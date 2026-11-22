@@ -4,9 +4,8 @@ Secure Script Signature and Authentication Tool
 <img width="959" height="308" alt="image" src="https://github.com/user-attachments/assets/dbf3d27d-03c8-405b-9788-ec09f0a12433" />
 
 SIGMON (`signing/sigmon.sh`) signs shell scripts and web pages so that copies of them, and anyone checking them, can confirm
-a file really came from you and wasn't changed on the way. It runs in Git Bash on this PC. Signing ECDSA needs OpenSSL 1.1 or
-later (for deterministic signatures); the machines that only check signatures can use any OpenSSL version. It is meant to run
-within your development environment to help sign released versions, but can certainly run on a router as well.
+a file really came from you and wasn't changed on the way. It runs in Git Bash on this PC. Signing ECDSA needs OpenSSL 3.2 or
+later (for deterministic signatures); the machines that only check signatures can use any OpenSSL version (like OpenSSL v1.0+ that many older routers still use). It is meant to run within your development environment to help sign released versions, but can certainly run on a router as well.
 
 ## How signing works, in short
 
