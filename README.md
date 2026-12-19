@@ -1,11 +1,12 @@
-# SIGMON
+# SIGMON v1.3.1
 Secure Script Signature and Authentication Tool
 
 <img width="959" height="308" alt="image" src="https://github.com/user-attachments/assets/dbf3d27d-03c8-405b-9788-ec09f0a12433" />
 
 SIGMON (`signing/sigmon.sh`) signs shell scripts and web pages so that copies of them, and anyone checking them, can confirm
 a file really came from you and wasn't changed on the way. It runs in Git Bash on this PC. Signing ECDSA needs OpenSSL 3.2 or
-later (for deterministic signatures); the machines that only check signatures can use any OpenSSL version (like OpenSSL v1.0+ that many older routers still use). It is meant to run within your development environment to help sign released versions, but can certainly run on a router as well.
+later (for deterministic signatures), and ML-DSA-87 needs 3.5 or later. The machines that only check signatures can use any
+OpenSSL version for ECDSA and RSA-PSS; checking ML-DSA-87 needs 3.5 or later there too.
 
 ## How signing works, in short
 
@@ -26,27 +27,37 @@ later (for deterministic signatures); the machines that only check signatures ca
 - Use a long passphrase (12 characters or more) and don't store it next to the key.
 - **Publish your key's fingerprint** (Tools, Public keys and fingerprints), for example in your README, so users can confirm
   a signature came from your key.
-- Use **one key per method for all of your scripts**: one key to protect, back up and publish.
+- Use **one key per type for all of your scripts**: one key of each type to protect, back up and publish.
 - Never edit a key block by hand: SIGMON keeps it current, and a wrong key there makes every update fail its check.
 
 ## Signing methods
 
-Each project picks one method. You can have a key pair for each method; one pair per method signs all of your scripts.
+Each project picks one method. You can have a key pair of each type; one pair per type signs all of your scripts.
 
 | Method | Signature size | Notes |
 |---|---|---|
-| **ECDSA P-256 + SHA-256** | 2 lines | The usual choice: small and quick to check. Signatures are deterministic (RFC 6979): signing the same file twice gives the same bytes. |
+| **ECDSA P-256 + SHA-256** | 2 lines | Small and quick to check, by any openssl. Signatures are deterministic (RFC 6979): signing the same file twice gives the same bytes. |
 | **RSA-PSS 4096 + SHA-256** | 11 lines | The older, widely supported method. Salt length 32; a check must verify with `-sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:32`. |
+| **ECDSA P-384 + SHA-384** | 2 lines | Stronger ECDSA, deterministic too; any openssl checks it with `dgst -sha384`. |
+| **P-384 + ML-DSA-87** | 2 + 97 lines | Post-quantum: two signatures, ML-DSA-87 (FIPS 204, deterministic) and ECDSA P-384. A copy whose openssl is 3.5 or later requires **both**; an older one checks P-384. |
 
-Both are secure. Pick the one that you feel would bring the most security and compatibility. A project can switch later in two
-releases (see Switching a project's method). The method code is kept in one place in `sigmon.sh` (the `m*` functions and
-`methodlist`), so another method such as Ed25519 can be added later without changing the flow.
+All are secure today; only the last holds up against a future quantum computer. Pick the one your users' copies, and their
+update check, expect. A project can switch later through a bridge release (see Switching a project's method). The method
+code is kept in one place in `sigmon.sh` (the `m*` functions, `methodlist` for key types and `schemelist` for methods).
+
+**Why both signatures, and why the check requires both:** an older openssl can't read ML-DSA-87, so P-384 keeps those copies
+checking. Where openssl can read it, the check refuses a copy whose ML-DSA-87 signature is missing or wrong, even if P-384
+matches; otherwise someone able to forge P-384 could just cut the ML-DSA-87 part out.
 
 ## What it signs
 
 - **Shell-style files** (`.sh`, any file starting with `#!`, and other files where `#` starts a comment): the signature
   is a `#` comment block at the very end, after a `#Signed: <UTC date> (v<version>)` line.
 - **Web pages** (`.asp`, `.htm`, `.html`): the same block wrapped in `<!-- -->`, after `<!-- Signed: ... -->`.
+- **P-384 + ML-DSA-87:** the ML-DSA-87 signature comes first, in its own section (`#-----BEGIN ML-DSA-87 SIGNATURE-----` to
+  `#-----END ML-DSA-87 SIGNATURE-----`, inside its own `<!-- -->` on a page), signing everything above it. The usual block
+  follows, with the P-384 signature over everything above it, the ML-DSA-87 section included. Checks that know only the usual
+  block (older copies of your script, other tools that check scripts) read the section as comments and keep working.
 - JavaScript, CSS, JSON, images, archives and any file holding binary data are refused.
 - Files signed before are fine: SIGMON replaces the old signature when it signs again.
 
@@ -66,7 +77,7 @@ SIGMON explains the key pair, then asks where your keys live. Type a full path (
 - **To keep a key you already have:** enter its folder. SIGMON finds the key pair there (`<name>.key` with `<name>.pub`)
   and asks to use it.
 - **To start fresh:** enter an empty folder. Your first project makes the key, named `sigmon-release`
-  (`sigmon-release-rsa` for RSA-PSS).
+  (`sigmon-release-rsa` for RSA-PSS, `-p384` for P-384, `-mldsa87` for ML-DSA-87).
 
 SIGMON's own settings and project list are in `~/.sigmon/` (`SIGMON_HOME` moves them).
 
@@ -104,7 +115,7 @@ line endings, a key block that no longer holds your key) stops the flow at that 
 
 | Step | What it does |
 |---|---|
-| 1 Signing key | Pick the method. If you have no key for it, SIGMON makes one now (you choose the passphrase). For a project already released with a key, picking another method starts the two-release switch. |
+| 1 Signing key | Pick the method. If you have no key for it, SIGMON makes one now (you choose the passphrase). For a project already released with a key, picking another method starts the switch through a bridge release; while it is under way, and until the old key is taken out, step 1 shows the switch screen. |
 | 2 Project | A name (for menus and `-sign NAME`) and the source folder: your working copies, the files you edit. |
 | 3 Files | The files you publish: usually the script, plus its web page. Optional: a check command SIGMON runs in the source folder before every signing; if it fails, nothing is signed. |
 | 4 Release folder | Where the signed copies go (default: `release/` in the source folder). It must differ from the source folder, so working copies stay unsigned. |
@@ -175,9 +186,11 @@ esac
 ```
 
 The results are 0 genuine; 1 altered, or signed with another key; 2 no `openssl`; 3 not signed; 4 no key in this copy. The
-reason is in `$relsigerr`; on success `$relsigfp` and `$relsigsigned` hold the key fingerprint and the Signed line. Use
-`asp` instead of `sh` for a web page. The check reads an RSA key as RSA-PSS (salt length 32) and any other as ECDSA, and
-uses the `openssl` already on the user's system. It was tested under bash, dash and BusyBox ash.
+reason is in `$relsigerr`; on success `$relsigfp` and `$relsigsigned` hold the key fingerprint and the Signed line, and
+`$relsigpq` is 1 when the ML-DSA-87 signature was checked too (`$relsigpqfp` its key). Use `asp` instead of `sh` for a web
+page. The check reads an RSA key as RSA-PSS (salt length 32), a P-384 key with SHA-384, and any other as ECDSA P-256. It
+prefers an `openssl` that knows ML-DSA-87, and then requires the ML-DSA-87 signature whenever the key block holds an
+ML-DSA-87 key. It was tested under bash, dash and BusyBox ash, with OpenSSL 3.5 and with an openssl that has no ML-DSA.
 
 If the script already has a `releasesigverify` that can't check the project's method, step 6 warns, and offers to replace
 that function (the lines it replaces are reported) with SIGMON's version, which is called the same way.
@@ -211,16 +224,27 @@ project's part in them, and what to do next:
 
 ## Switching a project's method
 
-Changing the method in step 1 of a project that has been released with a key opens a screen with the same idea:
+Changing the method in step 1 of a project that has been released with a key opens a screen with the same idea. Step 1 of
+the release flow shows that screen while a switch is under way, and until the old key is taken out:
 
-1. Make the new method's key (if you don't have it).
-2. Write it into the key block beside the current key.
-3. Make sure the update check can verify the new method (step 6 replaces an old one).
-4. Sign and publish a release, still with the current method.
-5. Switch (SIGMON warns first if step 4 isn't done). The key block then holds only the new method's key.
-6. Your next release is signed with the new method.
+1. Make the new method's key(s) (any you don't have yet; each gets its own passphrase).
+2. Write them into the key block beside the current key (`s` does steps 1 and 2).
+3. Make sure the update check can verify the new method (step 6 of the release flow replaces an old one).
+4. Sign and publish a **bridge release**, still signed with the current method, so copies of your last release accept it.
+   It carries the new keys, and when the new method has a post-quantum key it already carries that signature too.
+   Sign as many bridge releases as you need (betas, test builds): nothing switches by itself.
+5. Switch once your users have had time to install a bridge release. Once one is out (the release folder's copy holds the
+   new keys), every signing asks "Make this release the switch?": `n` signs another bridge release, `y` switches and signs
+   this release with the new method. If that release then isn't signed (a wrong passphrase, a failed check), the switch
+   is undone and asked again next time. `5` on the screen also switches at once (it warns first if step 4 isn't done).
+   Copies that skipped every bridge release refuse later ones, and their users must reinstall by hand once.
+6. Sign and publish releases with the new method. The old key stays in the key block meanwhile, so copies keep accepting
+   it if you need to go back. SIGMON counts the releases (by version, so signing one version twice counts once).
+7. After 2 releases, step 1 shows a warning, the main menu an **Old key** line, and the screen's step 7 is to do: `7` takes
+   the old key out of the key block. Copies that install your next release refuse anything signed with the old key. `7`
+   before 2 releases asks first.
 
-A project never released with a key switches at once. `c` cancels a switch under way.
+A project never released with a key switches at once. `c` cancels a switch under way and takes the new keys back out.
 
 ## Commands
 
@@ -239,17 +263,19 @@ sh signing/sigmon.sh -fingerprint                         show the public keys a
 `-sign` shows the seven steps first and refuses while one of steps 1-5 is to do. Before asking for the passphrase it checks
 LF line endings, the shell syntax, that the key block holds your current key, and the check command. It warns, and asks
 before going on, when a file's version is older than its last signed copy, when users of the last signed copy don't hold
-the signing key, or when the script's update check can't verify the method.
+the signing key, or when the script's update check can't verify the method. With P-384 + ML-DSA-87 it asks for both
+passphrases, checks each key is in the key block, and the tamper test must read BAD for each signature on its own.
 
 ## Files
 
 | Path | What |
 |---|---|
 | `~/.sigmon/sigmon.cfg` | Key folder, key name, openssl command |
-| `~/.sigmon/projects/<name>.cfg` | One per project: folders, files, method (and a switch under way), key block, your choices on steps 5 and 6, check command |
+| `~/.sigmon/projects/<name>.cfg` | One per project: folders, files, method (and a switch under way, or the old key kept after one and the releases signed since), key block, your choices on steps 5 and 6, check command |
 | `~/.sigmon/backups/<file>.<date>` | A script as it was before SIGMON wrote a key or code into it |
 | `~/.sigmon/keychange-<method>` | A key change between its switch and the last project's release |
 | `<key folder>/<key name>.key`, `.pub` | The ECDSA key pair; the private key is AES-256 encrypted with your passphrase |
 | `<key folder>/<key name>-rsa.key`, `-rsa.pub` | The RSA-PSS key pair |
-| `<key folder>/<key name>[-rsa]-next.*` | A new key waiting for step 4 of a key change |
+| `<key folder>/<key name>-p384.*`, `-mldsa87.*` | The ECDSA P-384 and ML-DSA-87 key pairs |
+| `<key folder>/<key name>[-<type>]-next.*` | A new key waiting for step 4 of a key change |
 | `<key folder>/retired/` | Replaced, lost or cancelled keys |
