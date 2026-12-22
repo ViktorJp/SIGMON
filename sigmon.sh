@@ -1,8 +1,9 @@
 #!/bin/sh
 # ============================================================================================================================
-# SIGMON - release signing for shell scripts and web pages (private: never publish this tool, its settings or your keys)
-# Runs in Git Bash, or any POSIX shell with OpenSSL 3.5 or later (3.2 without ML-DSA). Signs files with ECDSA P-256 or P-384,
-# RSA-PSS 4096, or ECDSA P-384 plus ML-DSA-87 (post-quantum); the signature sits at the end of each file in comment blocks
+# SIGMON - release signing for .sh scripts and their web pages (private: never publish this tool, its settings or your keys)
+# Runs in Git Bash, or any POSIX shell with OpenSSL 3.5 or later (3.2 without ML-DSA/SLH-DSA). Signs files with ECDSA
+# (P-256, P-384, P-521) or RSA-PSS 4096, with or without a post-quantum ML-DSA or SLH-DSA signature, or with a post-quantum
+# key alone; the signature sits at the end of each file in comment blocks
 # (inside <!-- --> for web pages), and the public keys that check it sit inside the script, in its key block.
 #
 # Usage:
@@ -16,9 +17,12 @@
 #   sh signing/sigmon.sh -projects                      : list the projects
 #   sh signing/sigmon.sh -fingerprint                   : show the public keys and their fingerprints
 #
-# Signing methods (m): ecdsa = ECDSA P-256 + SHA-256 (deterministic, RFC 6979); rsapss = RSA-PSS 4096 + SHA-256, salt length 32;
-#   ecdsa384 = ECDSA P-384 + SHA-384; ecdsa384+mldsa87 = P-384 plus ML-DSA-87 (FIPS 204) in its own section above the P-384
-#   block. Copies with OpenSSL 3.5 or later require both signatures; older ones check P-384.
+# Key types: ecdsa = ECDSA P-256 + SHA-256, ecdsa384 = P-384 + SHA-384, ecdsa521 = P-521 + SHA-512 (deterministic, RFC 6979);
+#   rsapss = RSA-PSS 4096 + SHA-256, salt length 32; mldsa44/65/87 = ML-DSA (FIPS 204); slhsha2128s ... slhshake256f = SLH-DSA
+#   (FIPS 205, SHA2 or SHAKE, 128/192/256, s = small or f = fast). All post-quantum signing is deterministic.
+# Signing methods (m): one ECDSA/RSA type (ecdsa384), one plus a post-quantum type (ecdsa384+mldsa87), or a post-quantum type
+#   alone (mldsa65). A post-quantum signature sits in its own section above the ECDSA/RSA block, or last when it signs alone.
+#   Copies with OpenSSL 3.5 or later require it; older ones check the ECDSA/RSA block, and can't check a post-quantum one alone.
 #
 # Files:
 #   ~/.sigmon/sigmon.cfg                                : settings: key folder, key name, openssl command (SIGMON_HOME moves it)
@@ -26,19 +30,24 @@
 #                                                         the old key kept after one), key block, check command
 #   ~/.sigmon/backups/<file>.<date>                     : a script as it was before SIGMON wrote a key or code into it
 #   ~/.sigmon/keychange-<method>                        : a key change between its switch and the last project's release
+#   ~/.sigmon/history.log                               : every file signed: date, project, file, version, key type, fingerprint
 #   <key folder>/<key name>.key, .pub                   : the ECDSA key pair (private key AES-256 encrypted with your passphrase)
 #   <key folder>/<key name>-rsa.key, -rsa.pub           : the RSA-PSS key pair
-#   <key folder>/<key name>-p384.key, -mldsa87.key      : the ECDSA P-384 and ML-DSA-87 key pairs (each with its .pub)
+#   <key folder>/<key name>-p384.key, -p521.key         : the ECDSA P-384 and P-521 key pairs (each with its .pub)
+#   <key folder>/<key name>-mldsa65.key, -slhdsa-sha2-128s.key, ... : post-quantum key pairs, one per type
 #   <key folder>/<key name>[-<type>]-next.key, .pub     : a new key pair waiting to take over (Change a key)
-#   <key folder>/retired/                               : keys that were replaced
+#   <key folder>/retired/                               : keys that were replaced, cancelled or deleted (retired)
 # ============================================================================================================================
 
-toolversion="1.3.1"
+toolversion="1.4.0"
 sigmonhome="${SIGMON_HOME:-$HOME/.sigmon}"
 cfgfile="$sigmonhome/sigmon.cfg"
 projdir="$sigmonhome/projects"
-methodlist="ecdsa rsapss ecdsa384 mldsa87"  # key types; a new one adds its name here and a branch in each m* function
-schemelist="ecdsa rsapss ecdsa384 ecdsa384+mldsa87"  # what a project signs with: one key, or an ECDSA key plus a post-quantum key
+historyfile="$sigmonhome/history.log"  # one line per signed file: date|project|file|version|key type|fingerprint
+classiclist="ecdsa rsapss ecdsa384 ecdsa521"  # ECDSA/RSA key types, for the main signature block (every openssl checks them)
+pqlist="mldsa44 mldsa65 mldsa87 slhsha2128s slhsha2128f slhsha2192s slhsha2192f slhsha2256s slhsha2256f slhshake128s slhshake128f slhshake192s slhshake192f slhshake256s slhshake256f"  # post-quantum key types (OpenSSL 3.5+)
+methodlist="$classiclist $pqlist"  # every key type; a new one adds its name to a list above and a branch in each m* function
+schemelist="ecdsa rsapss ecdsa384 ecdsa384+mldsa87"  # the signing methods offered first; any ECDSA/RSA type, alone or with a post-quantum type, or a post-quantum type alone is valid
 oldkeyreleases=2  # releases signed after a method switch before SIGMON asks to take the old key out of the key block
 
 # Defaults, overridden by sigmon.cfg
@@ -55,9 +64,11 @@ InvGreen="\033[1;42m"
 InvRed="\033[1;41m"
 CClear="\033[0m"
 
+typesonly="SIGMON signs shell scripts (.sh) and their web pages (.asp, .htm, .html) only"  # the refusal for any other file
 sigbegin="#-----BEGIN SIGNATURE-----"
 sigend="#-----END SIGNATURE-----"
 work=""
+sigproj=""  # the project being signed, for the signing history (empty for a single file)
 interactive=0  # 1 when typing at a terminal: screens are cleared, results wait for Enter, errors stay 3 s; off for piped input
 [ -t 0 ] && [ -t 1 ] && interactive=1
 [ -n "$SIGMON_INTERACTIVE" ] && interactive="$SIGMON_INTERACTIVE"
@@ -83,18 +94,25 @@ mvalid() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# svalid $1=signing method succeeds for one a project can sign with (schemelist)
+# svalid $1=signing method succeeds for one a project can sign with: an ECDSA/RSA type, one plus a post-quantum type, or a post-quantum type
 
 svalid() {
-  case " $schemelist " in *" $1 "*) [ -n "$1" ] ;; *) return 1 ;; esac
+  case "$1" in
+    *+*) mvalid "${1%%+*}" && ! mispq "${1%%+*}" && mvalid "${1#*+}" && mispq "${1#*+}" ;;
+    *) mvalid "$1" ;;
+  esac
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# schparts $1=signing method sets sc (its ECDSA or RSA key type, for the main block) and sq (its post-quantum key type, or empty)
+# schparts $1=signing method sets sc (its ECDSA or RSA key type, for the main block, or empty) and sq (its post-quantum key type, or empty)
 
 schparts() {
   sc="${1%%+*}"; sq=""
-  case "$1" in *+*) sq="${1#*+}" ;; esac
+  case "$1" in
+    *+*) sq="${1#*+}" ;;
+    *) mispq "$sc" && { sq="$sc"; sc=""; } ;;
+  esac
+  return 0
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -102,36 +120,62 @@ schparts() {
 
 schkeys() {
   schparts "$1"
-  echo "$sc${sq:+ $sq}"
+  echo $sc $sq
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# mispq $1=key type succeeds for a post-quantum key, which signs beside an ECDSA key in its own section
+# schjoin $1=ECDSA/RSA key type or empty $2=post-quantum key type or empty prints the signing method made of them
+
+schjoin() {
+  if [ -n "$1" ] && [ -n "$2" ]; then echo "$1+$2"; else echo "$1$2"; fi
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# allschemes prints every valid signing method, space separated
+
+allschemes() {
+  local c q out="$classiclist"
+  for c in $classiclist; do for q in $pqlist; do out="$out $c+$q"; done; done
+  echo "$out $pqlist"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# mispq $1=key type succeeds for a post-quantum key, which signs in its own section
 
 mispq() {
-  case "$1" in mldsa87) return 0 ;; esac
-  return 1
+  case "$1" in mldsa*|slh*) mvalid "$1" ;; *) return 1 ;; esac
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# mpqtag $1=post-quantum key type prints the name in its signature section's marker lines
+# mpqtag $1=post-quantum key type prints openssl's name for it, also used in its signature section's marker lines
 
 mpqtag() {
-  case "$1" in mldsa87) echo "ML-DSA-87" ;; esac
+  case "$1" in
+    mldsa*) echo "ML-DSA-${1#mldsa}" ;;
+    slhsha2*) echo "SLH-DSA-SHA2-${1#slhsha2}" ;;
+    slhshake*) echo "SLH-DSA-SHAKE-${1#slhshake}" ;;
+  esac
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# mfromtag $1=openssl's name for a post-quantum key type prints SIGMON's name for it
+
+mfromtag() {
+  local m=""
+  case "$1" in
+    ML-DSA-*) m="mldsa${1#ML-DSA-}" ;;
+    SLH-DSA-SHA2-*) m="slhsha2${1#SLH-DSA-SHA2-}" ;;
+    SLH-DSA-SHAKE-*) m="slhshake${1#SLH-DSA-SHAKE-}" ;;
+  esac
+  mispq "$m" && echo "$m"
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # mlabel $1=key type or signing method prints its full name
 
 mlabel() {
-  case "$1" in
-    ecdsa) echo "ECDSA P-256 + SHA-256" ;;
-    rsapss) echo "RSA-PSS 4096 + SHA-256" ;;
-    ecdsa384) echo "ECDSA P-384 + SHA-384" ;;
-    mldsa87) echo "ML-DSA-87 (post-quantum)" ;;
-    ecdsa384+mldsa87) echo "ECDSA P-384 + ML-DSA-87" ;;
-    *) echo "unknown method ($1)" ;;
-  esac
+  mnames "$1"
+  echo "$ml"
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -143,15 +187,93 @@ mshort() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
+# msecbits $1=key type prints its security level in bits, also set in msb (NIST category for post-quantum types in mcat)
+
+msecbits() {
+  mcat=""
+  case "$1" in
+    ecdsa) msb=128 ;;
+    rsapss) msb=140 ;;
+    ecdsa384) msb=192 ;;
+    ecdsa521) msb=256 ;;
+    mldsa44) mcat=2; msb=128 ;;
+    mldsa65) mcat=3; msb=192 ;;
+    mldsa87) mcat=5; msb=256 ;;
+    slh*128?) mcat=1; msb=128 ;;
+    slh*192?) mcat=3; msb=192 ;;
+    slh*256?) mcat=5; msb=256 ;;
+    *) msb="" ;;
+  esac
+  [ -n "$msb" ] && echo "$msb"
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# msigbytes $1=key type prints its signature's size in bytes (the largest, for ECDSA's DER form)
+
+msigbytes() {
+  case "$1" in
+    ecdsa) echo 72 ;;
+    ecdsa384) echo 104 ;;
+    ecdsa521) echo 139 ;;
+    rsapss) echo 512 ;;
+    mldsa44) echo 2420 ;;
+    mldsa65) echo 3309 ;;
+    mldsa87) echo 4627 ;;
+    slh*128s) echo 7856 ;;
+    slh*128f) echo 17088 ;;
+    slh*192s) echo 16224 ;;
+    slh*192f) echo 35664 ;;
+    slh*256s) echo 29792 ;;
+    slh*256f) echo 49856 ;;
+  esac
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# mpubbytes $1=key type prints its public key's size in bytes
+
+mpubbytes() {
+  case "$1" in
+    ecdsa) echo 65 ;;
+    ecdsa384) echo 97 ;;
+    ecdsa521) echo 133 ;;
+    rsapss) echo 512 ;;
+    mldsa44) echo 1312 ;;
+    mldsa65) echo 1952 ;;
+    mldsa87) echo 2592 ;;
+    slh*128?) echo 32 ;;
+    slh*192?) echo 48 ;;
+    slh*256?) echo 64 ;;
+  esac
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# msiglines $1=key type prints about how many lines its signature adds to a signed file (base64, 64 per line, plus 2 marker lines)
+
+msiglines() {
+  local b
+  b="$(msigbytes "$1")"
+  [ -n "$b" ] || return 0
+  echo $(( (((b + 2) / 3) * 4 + 63) / 64 + 2 ))
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
 # mabout $1=key type or signing method prints one plain line on when to choose it
 
 mabout() {
+  local l
   case "$1" in
     ecdsa) echo "small (the signature is 2 lines) and quick to check; checked by every openssl" ;;
     rsapss) echo "the older, widely supported method; larger (the signature is 11 lines)" ;;
     ecdsa384) echo "stronger ECDSA, still 2 lines; checked by every openssl" ;;
-    mldsa87) echo "post-quantum; signs beside an ECDSA key, never alone" ;;
-    ecdsa384+mldsa87) echo "post-quantum: OpenSSL 3.5+ checks both signatures, older ones P-384 (adds about 100 lines)" ;;
+    ecdsa521) echo "strongest ECDSA, 3 lines; checked by every openssl" ;;
+    *+*) l=$(( $(msiglines "${1#*+}") + $(msiglines "${1%%+*}") ))
+         [ "$l" -ge 20 ] && l=$(( (l + 5) / 10 * 10 ))
+         mnames "${1%%+*}"
+         echo "post-quantum: OpenSSL 3.5+ checks both signatures, older ones ${ms#ECDSA } (adds about $l lines)" ;;
+    *) mispq "$1" || return 0
+       l="$(msiglines "$1")"; [ "$l" -ge 20 ] && l=$(( (l + 5) / 10 * 10 ))
+       echo "post-quantum alone: OpenSSL 3.5+ only, older systems can't check it (adds about $l lines)" ;;
   esac
 }
 
@@ -159,10 +281,22 @@ mabout() {
 # msuffix $1=key type prints what its key files add to the key name (ECDSA P-256 has none, so a plain <name>.key pair is P-256)
 
 msuffix() {
+  msuffixv "$1"
+  echo "$msx"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# msuffixv $1=key type sets msx to msuffix's text without starting a subshell
+
+msuffixv() {
   case "$1" in
-    rsapss) echo "-rsa" ;;
-    ecdsa384) echo "-p384" ;;
-    mldsa87) echo "-mldsa87" ;;
+    rsapss) msx="-rsa" ;;
+    ecdsa384) msx="-p384" ;;
+    ecdsa521) msx="-p521" ;;
+    mldsa*) msx="-$1" ;;
+    slhsha2*) msx="-slhdsa-sha2-${1#slhsha2}" ;;
+    slhshake*) msx="-slhdsa-shake-${1#slhshake}" ;;
+    *) msx="" ;;
   esac
 }
 
@@ -174,29 +308,31 @@ mgenargs() {
     ecdsa) echo "-algorithm EC -pkeyopt ec_paramgen_curve:P-256 -pkeyopt ec_param_enc:named_curve" ;;
     rsapss) echo "-algorithm RSA -pkeyopt rsa_keygen_bits:4096" ;;
     ecdsa384) echo "-algorithm EC -pkeyopt ec_paramgen_curve:P-384 -pkeyopt ec_param_enc:named_curve" ;;
-    mldsa87) echo "-algorithm ML-DSA-87" ;;
+    ecdsa521) echo "-algorithm EC -pkeyopt ec_paramgen_curve:P-521 -pkeyopt ec_param_enc:named_curve" ;;
+    *) mispq "$1" && echo "-algorithm $(mpqtag "$1")" ;;
   esac
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# mdigest $1=key type prints the digest its signature uses with openssl dgst (none for ML-DSA, which signs the file itself)
+# mdigest $1=key type prints the digest its signature uses with openssl dgst (none for post-quantum types, which sign the file itself)
 
 mdigest() {
   case "$1" in
     ecdsa384) echo "sha384" ;;
-    mldsa87) ;;
+    ecdsa521) echo "sha512" ;;
+    mldsa*|slh*) ;;
     *) echo "sha256" ;;
   esac
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# msignargs $1=key type prints its signing options (ECDSA: deterministic nonces, RFC 6979; RSA: PSS, salt 32; ML-DSA: deterministic)
+# msignargs $1=key type prints its signing options (ECDSA: deterministic nonces, RFC 6979; RSA: PSS, salt 32; post-quantum: deterministic)
 
 msignargs() {
   case "$1" in
-    ecdsa|ecdsa384) echo "-sigopt nonce-type:1" ;;
+    ecdsa|ecdsa384|ecdsa521) echo "-sigopt nonce-type:1" ;;
     rsapss) echo "-sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:32" ;;
-    mldsa87) echo "-pkeyopt deterministic:1" ;;
+    mldsa*|slh*) echo "-pkeyopt deterministic:1" ;;
   esac
 }
 
@@ -213,11 +349,22 @@ mverifyargs() {
 # mrouterhint $1=key type prints text found in a script's own releasesigverify when that check can verify it (| separates choices)
 
 mrouterhint() {
+  mrouterhintv "$1"
+  echo "$mrh"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# mrouterhintv $1=key type sets mrh to mrouterhint's text without starting a subshell
+
+mrouterhintv() {
   case "$1" in
-    ecdsa) echo "dgst -sha256 -verify|kind=ec" ;;
-    rsapss) echo "rsa_padding_mode:pss" ;;
-    ecdsa384) echo "kind=p384" ;;
-    mldsa87) echo "kind=mldsa87" ;;
+    ecdsa) mrh="dgst -sha256 -verify|kind=ec" ;;
+    rsapss) mrh="rsa_padding_mode:pss" ;;
+    ecdsa384) mrh="kind=p384" ;;
+    ecdsa521) mrh="kind=p521" ;;
+    mldsa87) mrh="kind=mldsa87|kind=pq" ;;
+    mldsa*|slh*) mrh="kind=pq" ;;
+    *) mrh="" ;;
   esac
 }
 
@@ -225,10 +372,13 @@ mrouterhint() {
 # mofkey $1=public key file prints the key type it holds
 
 mofkey() {
-  case "$(ossl pkey -pubin -in "$1" -text -noout 2>/dev/null | tr -d '\r')" in
-    *ML-DSA-87*) echo mldsa87 ;;
+  local t
+  t="$(ossl pkey -pubin -in "$1" -text -noout 2>/dev/null | tr -d '\r')"
+  case "$t" in
+    ML-DSA-*|SLH-DSA-*) mfromtag "${t%% *}" ;;
     *Modulus*) echo rsapss ;;
     *P-384*|*secp384r1*) echo ecdsa384 ;;
+    *P-521*|*secp521r1*) echo ecdsa521 ;;
     *prime256v1*|*P-256*) echo ecdsa ;;
     *) return 1 ;;
   esac
@@ -239,7 +389,7 @@ mofkey() {
 
 mkeypaths() {
   local s
-  s="$(msuffix "$1")"
+  msuffixv "$1"; s="$msx"
   mk="$keydir/$keyname$s.key"; mp="$keydir/$keyname$s.pub"
   mnk="$keydir/$keyname$s-next.key"; mnp="$keydir/$keyname$s-next.pub"
 }
@@ -277,13 +427,18 @@ keycachereset() {
 # mnames $1=key type or signing method sets ml (full name) and ms (short name) without starting a subshell
 
 mnames() {
+  local a
   case "$1" in
     ecdsa) ml="ECDSA P-256 + SHA-256"; ms="ECDSA P-256" ;;
     rsapss) ml="RSA-PSS 4096 + SHA-256"; ms="RSA-PSS 4096" ;;
     ecdsa384) ml="ECDSA P-384 + SHA-384"; ms="ECDSA P-384" ;;
-    mldsa87) ml="ML-DSA-87 (post-quantum)"; ms="ML-DSA-87" ;;
-    ecdsa384+mldsa87) ml="ECDSA P-384 + ML-DSA-87"; ms="P-384 + ML-DSA-87" ;;
-    *) ml="unknown method ($1)"; ms="$1" ;;
+    ecdsa521) ml="ECDSA P-521 + SHA-512"; ms="ECDSA P-521" ;;
+    *+*) if svalid "$1"; then mnames "${1%%+*}"; a="$ms"; mnames "${1#*+}"; ml="$a + $ms"; ms="${a#ECDSA } + $ms"
+         else ml="unknown method ($1)"; ms="$1"; fi ;;
+    *) if mispq "$1"; then
+         case "$1" in mldsa*) ms="ML-DSA-${1#mldsa}" ;; slhsha2*) ms="SLH-DSA-SHA2-${1#slhsha2}" ;; *) ms="SLH-DSA-SHAKE-${1#slhshake}" ;; esac
+         ml="$ms (post-quantum)"
+       else ml="unknown method ($1)"; ms="$1"; fi ;;
   esac
 }
 
@@ -292,7 +447,7 @@ mnames() {
 
 mhintsall() {
   local m
-  for m in $methodlist; do printf '%s=%s;' "$m" "$(mrouterhint "$m")"; done
+  for m in $methodlist; do mrouterhintv "$m"; printf '%s=%s;' "$m" "$mrh"; done
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -322,11 +477,15 @@ methodswithkeys() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# schemeswithkeys prints the signing methods whose keys all exist, space separated
+# schemeswithkeys prints the signing methods whose keys all exist (ECDSA/RSA alone, with a post-quantum key, then post-quantum alone)
 
 schemeswithkeys() {
-  local m out=""
-  for m in $schemelist; do schhaskeys "$m" && out="${out:+$out }$m"; done
+  local c q cs="" qs="" out=""
+  for c in $classiclist; do mhaskey "$c" && cs="${cs:+$cs }$c"; done
+  for q in $pqlist; do mhaskey "$q" && qs="${qs:+$qs }$q"; done
+  out="$cs"
+  for c in $cs; do for q in $qs; do out="${out:+$out }$c+$q"; done; done
+  for q in $qs; do out="${out:+$out }$q"; done
   echo "$out"
 }
 
@@ -538,7 +697,7 @@ unlockkey() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# filetype $1=name prints html (.asp/.htm/.html, block inside <!-- -->), none (formats SIGMON can't sign) or hash (# block)
+# filetype $1=name prints hash (.sh, # block), html (.asp/.htm/.html, block inside <!-- -->) or none (any other file)
 
 filetype() {
   ftype "$1"
@@ -550,10 +709,9 @@ filetype() {
 
 ftype() {
   case "$1" in
+    *.[Ss][Hh]) ft=hash ;;
     *.[Aa][Ss][Pp]|*.[Hh][Tt][Mm]|*.[Hh][Tt][Mm][Ll]) ft=html ;;
-    *.[Jj][Ss]|*.[Mm][Jj][Ss]|*.[Cc][Ss][Ss]|*.[Jj][Ss][Oo][Nn]|*.[Pp][Nn][Gg]|*.[Jj][Pp][Gg]|*.[Jj][Pp][Ee][Gg]|*.[Gg][Ii][Ff]|*.[Ii][Cc][Oo]|*.[Ss][Vv][Gg]) ft=none ;;
-    *.[Zz][Ii][Pp]|*.[Gg][Zz]|*.[Tt][Gg][Zz]|*.[Tt][Aa][Rr]|*.[Ii][Pp][Kk]|*.[Bb][Ii][Nn]|*.[Ee][Xx][Ee]|*.[Pp][Dd][Ff]) ft=none ;;
-    *) ft=hash ;;
+    *) ft=none ;;
   esac
 }
 
@@ -577,7 +735,7 @@ vercmp() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# syntaxcmd $1=file prints the syntax check for a shell script (bash -n, else dash -n or sh -n), nothing for other files
+# syntaxcmd $1=file prints the syntax check for a .sh script (bash -n for a bash shebang, else dash -n or sh -n), nothing for a page
 
 syntaxcmd() {
   local l
@@ -585,9 +743,6 @@ syntaxcmd() {
   l="$(head -n 1 "$1" 2>/dev/null)"
   case "$l" in
     '#!'*bash*) echo "bash -n"; return 0 ;;
-    '#!'*/sh|'#!'*/sh' '*|'#!'*/ash*|'#!'*/dash*|'#!'*env' 'sh*) ;;
-    '#!'*) return 0 ;;
-    *) case "$1" in *.sh) ;; *) return 0 ;; esac ;;
   esac
   if which dash >/dev/null 2>&1; then echo "dash -n"; else echo "sh -n"; fi
 }
@@ -630,7 +785,7 @@ haskey() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# sigparts $1=file [$2=hash|html, else from the name] finds its signature parts: sp_std (main block's first line), sp_pq (post-quantum section's first line, 0 for none), sp_pqb/sp_pqe (its marker lines), sp_tag; 0 ok, 1 malformed, 3 no block
+# sigparts $1=file [$2=hash|html, else from the name] finds its signature parts: sp_std (main block's first line, 0 for none), sp_pq (post-quantum section's first line, 0 for none), sp_pqb/sp_pqe (its marker lines), sp_tag; 0 ok, 1 malformed, 3 no signature
 
 sigparts() {
   local r h=0 t="$2"
@@ -639,18 +794,22 @@ sigparts() {
   r="$(awk -v html="$h" -v sb="$sigbegin" '
     { l[NR] = $0; sub(/\r$/, "", l[NR]); if (!n && l[NR] == sb) n = NR }
     END {
-      if (!n) { print 3; exit }
-      std = n
-      if (html) { if (n < 2 || l[n - 1] != "<!--") { print 1; exit } std = n - 1 }
-      e = std - 1; pq = 0; pqb = 0; tag = "-"
+      std = 0
+      if (n) {
+        std = n
+        if (html) { if (n < 2 || l[n - 1] != "<!--") { print 1; exit } std = n - 1 }
+        e = std - 1
+      } else e = NR
+      pq = 0; pqb = 0; tag = "-"
       if (html) { if (e >= 1 && l[e] == "-->") e--; else e = 0 }
-      if (e >= 1 && l[e] ~ /^#-----END [A-Z0-9-]+ SIGNATURE-----$/) {
+      if (e >= 1 && l[e] ~ /^#-----END [A-Za-z0-9-]+ SIGNATURE-----$/) {
         tag = l[e]; sub(/^#-----END /, "", tag); sub(/ SIGNATURE-----$/, "", tag)
         for (i = e - 1; i >= 1; i--) { if (l[i] == "#-----BEGIN " tag " SIGNATURE-----") break; if (l[i] !~ /^#/) { print 1; exit } }
         if (i < 1) { print 1; exit }
         pqb = i; pq = i
         if (html) { if (i < 2 || l[i - 1] != "<!--") { print 1; exit } pq = i - 1 }
       } else e = 0
+      if (!n && !pq) { print 3; exit }
       print 0, std, pq, pqb, e, tag
     }' "$1" 2>/dev/null)"
   set -- $r
@@ -669,6 +828,7 @@ stripsig() {
     3) cp "$1" "$2"; return 0 ;;
     0) end=$((sp_std - 1)); [ "$sp_pq" -gt 0 ] && end=$((sp_pq - 1)) ;;
     *) n="$(grep -n "^$sigbegin\$" "$1" | head -n 1 | cut -d: -f1)"
+       [ -n "$n" ] || { cp "$1" "$2"; return 0; }
        end=$((n - 1))
        [ "$(sed -n "${end}p" "$1")" = "<!--" ] && end=$((end - 1)) ;;
   esac
@@ -676,14 +836,20 @@ stripsig() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# splitsigned $1=file $2=hash|html $3=folder writes body and sig there, and pqbody and pqsig for a post-quantum section: 0 ok, 1 malformed, 3 no block
+# splitsigned $1=file $2=hash|html $3=folder writes body and sig there (for a main block), and pqbody and pqsig for a post-quantum section: 0 ok, 1 malformed, 3 none
 
 splitsigned() {
   local f="$1" t="$2" d="$3" rc
-  rm -f "$d/pqbody" "$d/pqsig"
+  rm -f "$d/body" "$d/sig" "$d/pqbody" "$d/pqsig"
   sigparts "$f" "$t"
   rc=$?
   [ "$rc" -eq 0 ] || return "$rc"
+  if [ "$sp_std" -eq 0 ]; then
+    head -n "$((sp_pq - 1))" "$f" > "$d/pqbody"
+    sed -n "$((sp_pqb + 1)),$((sp_pqe - 1))p" "$f" | sed 's/^#//' | ossl base64 -d > "$d/pqsig" 2>/dev/null
+    [ -s "$d/pqsig" ] || return 1
+    return 0
+  fi
   head -n "$((sp_std - 1))" "$f" > "$d/body"
   tail -n "+$sp_std" "$f" > "$d/block"
   cat "$d/body" "$d/block" | cmp -s - "$f" || return 1
@@ -730,7 +896,7 @@ verifyfile() {
           vpq=0; vpqfp="$(pubfingerprint "$d/k$i")"; vpqmethod="$m"
         fi
       fi
-    elif [ "$vcl" != "0" ]; then
+    elif [ -s "$d/sig" ] && [ "$vcl" != "0" ]; then
       vcl=1
       if ossl dgst -"$(mdigest "$m")" -verify "$d/k$i" $(mverifyargs "$m") -signature "$d/sig" "$d/body" >/dev/null 2>&1; then
         vcl=0; vfp="$(pubfingerprint "$d/k$i")"; vmethod="$m"
@@ -785,7 +951,7 @@ keypairsin() {
     b="$(basename "${k%.key}")"
     case "$b" in *-next) continue ;; esac
     for m in $methodlist; do
-      s="$(msuffix "$m")"
+      msuffixv "$m"; s="$msx"
       [ -n "$s" ] && case "$b" in *"$s") b="${b%"$s"}" ;; esac
     done
     case " $out " in *" $b "*) ;; *) out="${out:+$out }$b" ;; esac
@@ -844,6 +1010,150 @@ askmethod() {
   read -r sel
   [ -z "$sel" ] && sel="$def"
   case "$sel" in ''|*[!0-9]*) say fail "Pick a number." >&2; return 1 ;; esac
+  m="$(echo $list | tr ' ' '\n' | sed -n "${sel}p")"
+  [ -n "$m" ] || { say fail "No method number $sel." >&2; return 1; }
+  echo "$m"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# mfamily $1=key type prints its family: ecdsa, rsa, mldsa or slhdsa
+
+mfamily() {
+  case "$1" in
+    ecdsa*) echo ecdsa ;;
+    rsapss) echo rsa ;;
+    mldsa*) echo mldsa ;;
+    slh*) echo slhdsa ;;
+  esac
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# levelrow $1=number $2=key type prints one row of the level table (security, sizes, lines added, whether you have the key)
+
+levelrow() {
+  local b l have=""
+  msecbits "$2" > /dev/null; b="$msb"
+  [ -n "$mcat" ] && b="$b bits (Cat $mcat)" || b="$b bits"
+  l="$(msiglines "$2")"
+  mhaskey "$2" && have="  (you have this key)"
+  mnames "$2"
+  printf "    ${CGreen}(%d)${CClear} %-20s %-18s %8s B %9s B %7s%s\n" "$1" "$ms" "$b" "$(mpubbytes "$2")" "$(msigbytes "$2")" "$l" "$have"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# picknum $1=prompt $2=count $3=default reads a number from 1 to count (Enter = default) into pn; 1 when it isn't one
+
+picknum() {
+  printf "  %s (1-%d) [%d]: " "$1" "$2" "$3" >&2
+  read -r pn
+  [ -z "$pn" ] && pn="$3"
+  case "$pn" in ''|*[!0-9]*) say fail "Pick a number." >&2; return 1 ;; esac
+  [ "$pn" -ge 1 ] && [ "$pn" -le "$2" ] || { say fail "No choice number $pn." >&2; return 1; }
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# askkeytype $1=default key type $2=intro line $3=any|classic|pq (a trailing 0 offers None) prints the key type picked (- for None): family, then level
+
+askkeytype() {
+  local mode="${3:-any}" none=0 fams="" f i def=1 list m n lv hs
+  case "$mode" in *0) none=1; mode="${mode%0}" ;; esac
+  case "$mode" in classic) fams="ecdsa rsa" ;; pq) fams="mldsa slhdsa" ;; *) fams="ecdsa rsa mldsa slhdsa" ;; esac
+  {
+    [ -n "$2" ] && { hl "$2"; echo ""; }
+    i=0
+    for f in $fams; do
+      i=$((i + 1))
+      [ "$f" = "$(mfamily "$1")" ] && def="$i"
+      case "$f" in
+        ecdsa) printf "    ${CGreen}(%d)${CClear} %-9s %s\n" "$i" "ECDSA" "P-256, P-384 or P-521; small signatures, checked by every openssl" ;;
+        rsa) printf "    ${CGreen}(%d)${CClear} %-9s %s\n" "$i" "RSA-PSS" "4096 bits; checked by every openssl" ;;
+        mldsa) printf "    ${CGreen}(%d)${CClear} %-9s %s\n" "$i" "ML-DSA" "post-quantum (FIPS 204, lattice-based); OpenSSL 3.5 or later" ;;
+        slhdsa) printf "    ${CGreen}(%d)${CClear} %-9s %s\n" "$i" "SLH-DSA" "post-quantum (FIPS 205, hash-based, SPHINCS+); large signatures; OpenSSL 3.5 or later" ;;
+      esac
+    done
+    [ "$none" -eq 1 ] && printf "    ${CGreen}(%d)${CClear} %-9s %s\n" "$((i + 1))" "None" "$( [ "$mode" = pq ] && echo "no post-quantum signature" || echo "no ECDSA/RSA signature: post-quantum alone (OpenSSL 3.5+ only)")"
+    echo ""
+  } >&2
+  n="$i"; [ "$none" -eq 1 ] && n=$((i + 1))
+  [ "$1" = "-" ] && [ "$none" -eq 1 ] && def="$n"
+  picknum "Key family" "$n" "$def" || return 1
+  [ "$none" -eq 1 ] && [ "$pn" -eq "$n" ] && { echo "-"; return 0; }
+  f="$(echo $fams | tr ' ' '\n' | sed -n "${pn}p")"
+  case "$f" in
+    rsa) echo rsapss; return 0 ;;
+    ecdsa) list="ecdsa ecdsa384 ecdsa521" ;;
+    mldsa) list="mldsa44 mldsa65 mldsa87" ;;
+    slhdsa) list="slhsha2128s slhsha2128f slhsha2192s slhsha2192f slhsha2256s slhsha2256f" ;;
+  esac
+  lv="$1"; case "$lv" in slhshake*) lv="slhsha2${lv#slhshake}" ;; esac
+  {
+    echo ""
+    printf "        %-20s %-18s %10s %11s %7s\n" "Type" "Security" "Public key" "Signature" "Lines"
+    i=0; def=1
+    for m in $list; do
+      i=$((i + 1))
+      [ "$m" = "$lv" ] && def="$i"
+      levelrow "$i" "$m"
+    done
+    echo ""
+    hl "Lines: about how many lines the signature adds to the end of each signed file."
+    [ "$f" = "slhdsa" ] && hl "s = small signature, slower to sign; f = fast to sign, about twice the size. Checking takes about as long either way."
+    echo ""
+  } >&2
+  picknum "Level" "$i" "$def" || return 1
+  m="$(echo $list | tr ' ' '\n' | sed -n "${pn}p")"
+  [ "$f" = "slhdsa" ] || { echo "$m"; return 0; }
+  hs=1; case "$1" in slhshake*) hs=2 ;; esac
+  {
+    echo ""
+    printf "    ${CGreen}(1)${CClear} %-9s %s\n" "SHA2" "built on SHA-256/SHA-512 (the more common choice)"
+    printf "    ${CGreen}(2)${CClear} %-9s %s\n" "SHAKE" "built on SHAKE256 (SHA-3); the same sizes"
+    echo ""
+  } >&2
+  picknum "Hash" 2 "$hs" || return 1
+  [ "$pn" -eq 2 ] && m="slhshake${m#slhsha2}"
+  echo "$m"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# askscheme $1=default $2=intro line prints the signing method picked: one of the common ones by number, or o to choose each key
+
+askscheme() {
+  local list="$schemelist" i m sel def=1 have c q
+  svalid "$1" && case " $list " in *" $1 "*) ;; *) list="$list $1" ;; esac
+  {
+    [ -n "$2" ] && hl "$2"
+    i=0
+    for m in $list; do
+      i=$((i + 1))
+      [ "$m" = "$1" ] && def="$i"
+      have=""
+      if schhaskeys "$m"; then case "$m" in *+*) have=" (you have these keys)" ;; *) have=" (you have this key)" ;; esac; fi
+      printf "    ${CGreen}(%d)${CClear} %-24s %s%s\n" "$i" "$(mshort "$m")" "$(mabout "$m")" "$have"
+    done
+    printf "    ${CGreen}(o)${CClear} %-24s %s\n" "Other" "choose the ECDSA/RSA key and the post-quantum key yourself (ML-DSA, SLH-DSA, P-521)"
+    echo ""
+    printf "  Signing method (1-%d, o=Other) [%d]: " "$i" "$def"
+  } >&2
+  read -r sel
+  [ -z "$sel" ] && sel="$def"
+  case "$sel" in
+    [Oo]) echo "" >&2
+          schparts "$1"
+          c="$(askkeytype "${sc:--}" "Main signature: ECDSA or RSA, checked by every openssl. None signs with a post-quantum key alone." classic0)" || return 1
+          echo "" >&2
+          if [ "$c" = "-" ]; then
+            q="$(askkeytype "$sq" "Post-quantum signature (required when there is no ECDSA/RSA signature):" pq)" || return 1
+            c=""
+          else
+            q="$(askkeytype "${sq:--}" "Post-quantum signature, checked beside it where OpenSSL 3.5 or later is found:" pq0)" || return 1
+            [ "$q" = "-" ] && q=""
+          fi
+          m="$(schjoin "$c" "$q")"
+          [ -z "$c" ] && { echo "" >&2; say warn "Post-quantum alone: systems without OpenSSL 3.5 can't check these releases at all." >&2; }
+          echo "$m"; return 0 ;;
+    ''|*[!0-9]*) say fail "Pick a number, or o." >&2; return 1 ;;
+  esac
   m="$(echo $list | tr ' ' '\n' | sed -n "${sel}p")"
   [ -n "$m" ] || { say fail "No method number $sel." >&2; return 1; }
   echo "$m"
@@ -1079,8 +1389,8 @@ projfacts() {
   projkeys "$work/pkx.pem"
   fs_kxn="$(grep -c '^-----BEGIN PUBLIC KEY-----$' "$work/pkx.pem")"
   [ "$#" -gt 0 ] || return 0
-  schparts "$p_method"; mkeyinfo "$sc"; t1="$mpt"; t2=""
-  [ -n "$p_nextmethod" ] && { schparts "$p_nextmethod"; mkeyinfo "$sc"; t2="$mpt"; }
+  schparts "$p_method"; mkeyinfo "${sc:-$sq}"; t1="$mpt"; t2=""
+  [ -n "$p_nextmethod" ] && { schparts "$p_nextmethod"; mkeyinfo "${sc:-$sq}"; t2="$mpt"; }
   kx="$(cat "$work/pkx.pem")"
   SIGMON_K1="$t1" SIGMON_K2="$t2" SIGMON_KX="$kx" awk -v BINMODE=3 -v map="$map" -v hints="$methodhints" -v q="'" "$scanawk"'
     function reset() { cr = 0; ver = ""; signed = ""; keys = ""; pk = 0; sig = 0; for (h in hm) seen[h] = 0; scanreset() }
@@ -1204,11 +1514,11 @@ flowstate() {
     done
     case "$p_method" in *+*) ;; *) kl="key $mfps..." ;; esac
     if [ -n "$miss" ]; then fsset 1 block "no $miss key yet" "SIGMON makes it in this step"
-    elif [ -n "$wrong" ]; then fsset 1 block "$wrong" "check the key name under Tools, Settings"
+    elif [ -n "$wrong" ]; then fsset 1 block "$wrong" "check the key set under Tools, Settings"
     else
       v="$pms, $kl"
       [ -n "$p_nextmethod" ] && v="$v; switching to $pns (step 1 shows where the switch is)"
-      [ -n "$nk" ] && v="$v; a new key is waiting (Change a key, k on the main menu)"
+      [ -n "$nk" ] && v="$v; a new key is waiting (Keys, k on the main menu, then c)"
       if [ -n "$p_oldmethod" ]; then
         oldkeycount; mnames "$p_oldmethod"
         if [ "$ok_n" -ge "$oldkeyreleases" ]; then
@@ -1233,7 +1543,7 @@ flowstate() {
     ftype "$f"
     pf "s$i" ok
     if [ "$pv" != "1" ]; then bad="$bad; $f is not in the source folder"
-    elif [ "$ft" = "none" ]; then bad="$bad; $f is a format SIGMON can't sign"
+    elif [ "$ft" = "none" ]; then bad="$bad; $f is not a .sh script or web page"
     elif pf "s$i" cr; [ "$pv" = "1" ]; then bad="$bad; $f has Windows (CRLF) line endings: convert it to LF"
     else pf "s$i" ver; files="${files:+$files, }$f${pv:+ v$pv}"; fi
     [ "$ft" = "hash" ] && t=1
@@ -1287,7 +1597,7 @@ flowstate() {
     if [ "$pv" = "1" ]; then pf "r$kb_fi" k1; [ "$pv" = "1" ] || fs_relwarn="users of the last release hold another key and will refuse this one"; fi
   fi
   if [ "$fs_block" -gt 0 ]; then fsset 7 wait "after the steps marked to do"
-  elif [ -n "$fs_relwarn" ]; then fsset 7 warn "ready, but $fs_relwarn" "see Change a key (k), or the method switch in step 1"
+  elif [ -n "$fs_relwarn" ]; then fsset 7 warn "ready, but $fs_relwarn" "see Keys (k), Change a key, or the method switch in step 1"
   else fsset 7 ready "ready${last:+; last signed $last}"; fi
   return 0
 }
@@ -1352,10 +1662,37 @@ projectstate() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# projectblock $1=number (or empty) prints the loaded project's list entry: name, method, state, folders and files
+# keydesc $1=signing method sets kd to its keys with their fingerprints (ECDSA P-256 9165994b... + ML-DSA-87 18a1b9ba...)
+
+keydesc() {
+  local k
+  kd=""
+  for k in $(schkeys "$1"); do
+    mkeyinfo "$k"; mnames "$k"
+    if [ -n "$mfp" ]; then kd="${kd:+$kd + }$ms $mfps..."; else kd="${kd:+$kd + }$ms (no key yet)"; fi
+  done
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# bridgeout succeeds when a release copy of the loaded project's script already carries every key of its switch target
+
+bridgeout() {
+  local f k ok
+  for f in $p_files; do
+    ftype "$f"; [ "$ft" = "hash" ] || continue
+    [ -f "$p_releasedir/$f" ] || continue
+    ok=1
+    for k in $(schkeys "$p_nextmethod"); do mkeypaths "$k"; haskey "$p_releasedir/$f" "$mp" || { ok=0; break; }; done
+    [ "$ok" -eq 1 ] && return 0
+  done
+  return 1
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# projectblock $1=number (or empty) prints the loaded project's list entry: name, state, the keys it signs with and why, folders, files
 
 projectblock() {
-  local f fl="" rel sl=""
+  local f fl="" rel sl="" from to
   for f in $p_files; do fl="${fl:+$fl, }$f"; done
   for f in $p_files; do
     rel="$p_releasedir/$f"
@@ -1363,10 +1700,28 @@ projectblock() {
   done
   projectcounts
   if [ -n "$1" ]; then printf "    ${CGreen}(%s)${CClear} %-14s" "$1" "$p_name"; else printf "    %-18s" "$p_name"; fi
-  printf " %-24s %b\n" "$(mshort "$p_method")$([ -n "$p_nextmethod" ] && echo " -> $(mshort "$p_nextmethod")")" "$(projectstate)"
-  printf "        ${CDkGray}source ${CClear} %s\n" "${p_sourcedir:-not set}"
-  printf "        ${CDkGray}files  ${CClear} %s\n" "${fl:-none}"
-  printf "        ${CDkGray}release${CClear} %s%s\n" "${p_releasedir:-not set}" "${sl:+   last signed $sl}"
+  if [ -n "$p_nextmethod" ]; then
+    mnames "$p_method"; from="$ms"; mnames "$p_nextmethod"; to="$ms"
+    printf " ${CYellow}%-52s${CClear} %b\n" "BRIDGE: switching $from -> $to" "$(projectstate)"
+    if bridgeout; then printf "        ${CDkGray}switch      ${CClear} a bridge release is out; each signing asks whether that release is the switch (y), or another bridge\n"
+    else printf "        ${CDkGray}switch      ${CClear} next: sign the first bridge release; it still signs the old way and carries the new keys\n"; fi
+    projsignkeys; keydesc "$(schjoin "$ps_c" "$ps_q")"
+    printf "        ${CDkGray}signs now   ${CClear} %s   (bridge releases)\n" "$kd"
+    keydesc "$p_nextmethod"
+    printf "        ${CDkGray}switching to${CClear} %s   (after the switch)\n" "$kd"
+  else
+    mnames "$p_method"
+    printf " %-52s %b\n" "$ms" "$(projectstate)"
+    keydesc "$p_method"
+    printf "        ${CDkGray}signs with  ${CClear} %s\n" "$kd"
+  fi
+  if [ -n "$p_oldmethod" ]; then
+    oldkeycount; keydesc "$p_oldmethod"
+    printf "        ${CDkGray}old key     ${CClear} %s, kept in the key block (%s of %s releases since the switch)\n" "$kd" "$ok_n" "$oldkeyreleases"
+  fi
+  printf "        ${CDkGray}source      ${CClear} %s\n" "${p_sourcedir:-not set}"
+  printf "        ${CDkGray}files       ${CClear} %s\n" "${fl:-none}"
+  printf "        ${CDkGray}release     ${CClear} %s%s\n" "${p_releasedir:-not set}" "${sl:+   last signed $sl}"
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -1432,7 +1787,7 @@ askfolder() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# candidates $1=folder prints the files there SIGMON could sign: .sh, web pages, and files starting with #!
+# candidates $1=folder prints the files there SIGMON could sign: .sh scripts and web pages
 
 candidates() {
   local f b
@@ -1440,9 +1795,7 @@ candidates() {
     [ -f "$f" ] || continue
     b="$(basename "$f")"
     case "$b" in *' '*) continue ;; esac
-    ftype "$b"; case "$ft" in none) continue ;; html) echo "$b"; continue ;; esac
-    case "$b" in *.sh) echo "$b"; continue ;; esac
-    [ "$(head -c 2 "$f" 2>/dev/null)" = "#!" ] && echo "$b"
+    ftype "$b"; [ "$ft" = "none" ] || echo "$b"
   done
 }
 
@@ -1469,7 +1822,7 @@ askfiles() {
     esac
     safetext "$n" || { safewhy "$?" "file name"; return 1; }
     [ -f "$src/$n" ] || { say fail "$n is not in $src." >&2; return 1; }
-    { ftype "$n"; [ "$ft" = "none" ]; } && { say fail "$n: SIGMON signs shell-style (#) files and web pages only." >&2; return 1; }
+    { ftype "$n"; [ "$ft" = "none" ]; } && { say fail "$n: $typesonly." >&2; return 1; }
     case " $out " in *" $n "*) ;; *) out="${out:+$out }$n" ;; esac
   done
   [ -n "$out" ] || return 1
@@ -1713,12 +2066,13 @@ fstep1() {
   if [ -n "$p_nextmethod" ] || [ -n "$p_oldmethod" ]; then vmethodswitch; return $?; fi
   hl "SIGMON signs with your private key, which only you hold: it stays on this PC, encrypted with a passphrase. Copies of"
   hl "your script check each signature with the matching public key, which SIGMON writes into the script in step 5."
-  hl "One key per type serves all of your projects. P-384 + ML-DSA-87 adds a post-quantum signature: copies of your script"
-  hl "on a system with OpenSSL 3.5 or later check both signatures, older ones check P-384. Every openssl checks ECDSA."
+  hl "One key per type serves all of your projects. A post-quantum key (ML-DSA or SLH-DSA) adds a second signature: copies of"
+  hl "your script on a system with OpenSSL 3.5 or later check both, older ones check the ECDSA/RSA one. Every openssl checks"
+  hl "ECDSA and RSA. Other (o) offers every type: ECDSA P-521, ML-DSA-44/65/87, the twelve SLH-DSA sets, and post-quantum alone."
   def="$p_method"
   [ -n "$def" ] || def="$(schemeswithkeys | cut -d' ' -f1)"
   [ -n "$def" ] || def="ecdsa"
-  m="$(askmethod "$def" "" "$schemelist")" || return 1
+  m="$(askscheme "$def" "")" || return 1
   if [ -n "$p_method" ] && [ "$m" != "$p_method" ] && [ -f "$projdir/$p_name.cfg" ]; then
     if releasedwithkeys; then vmethodswitch "$m"; return $?; fi
     say info "No release of $p_name holds a key yet, so it switches to $(mshort "$m") at once."
@@ -1742,7 +2096,7 @@ fstep1() {
     fi
   done
   if [ "$made" -eq 1 ]; then
-    hl "Back the key up now (Tools, t on the main menu, then Back up keys) and keep the passphrase safe. Without both you"
+    hl "Back the key up now (Keys, k on the main menu, then Back up keys) and keep the passphrase safe. Without both you"
     hl "can't sign with this key again, and copies of your script would refuse releases signed with any other key."
   fi
   [ -f "$projdir/$p_name.cfg" ] && { saveproject || return 1; }
@@ -1781,7 +2135,7 @@ fstep3() {
   local v
   stephead 3 "Files to sign"
   hl "Pick the files you publish: usually the script, plus its web page if it has one. Files signed before are fine: SIGMON"
-  hl "replaces the old signature when it signs. It signs shell-style (#) files and web pages (.asp, .htm, .html)."
+  hl "replaces the old signature when it signs. It signs .sh scripts and their web pages (.asp, .htm, .html)."
   [ "$fs_tag3" = "block" ] && [ -n "$p_files" ] && { echo ""; say fail "$fs_text3"; }
   v="$(askfiles "$p_sourcedir" "$p_files")" || return 1
   p_files="$v"
@@ -1974,8 +2328,8 @@ replacecheck() {
   e="$(awk -v s="$kb_chk" 'NR > s && /^}/ { print NR; exit }' "$f")"
   [ -n "$e" ] || { say fail "Can't find the end of releasesigverify (a line holding only }) after line $kb_chk."; return 1; }
   kfn="${kb_fn:-releasepubkeys}"
-  hl "SIGMON can replace it (lines $kb_chk-$e of $kb_chkfile) with its own version, which checks ECDSA (P-256 and P-384), RSA-PSS"
-  hl "and ML-DSA-87 alike, and is called the same way."
+  hl "SIGMON can replace it (lines $kb_chk-$e of $kb_chkfile) with its own version, which checks ECDSA (P-256, P-384, P-521),"
+  hl "RSA-PSS, ML-DSA and SLH-DSA alike, and is called the same way."
   blank
   printf "  (y) Replace it   (n) Leave it: "
   read -r a || return 2
@@ -2126,7 +2480,7 @@ vmethodswitch() {
     schparts "$from"; oldc="$sc"
     schparts "$m"; newc="$sc"
     oms=""; [ "$stage" = old ] && oms="$fms"
-    [ "$stage" = switch ] && [ "$oldc" != "$newc" ] && { mnames "$oldc"; oms="$ms"; }
+    [ "$stage" = switch ] && [ -n "$oldc" ] && [ "$oldc" != "$newc" ] && { mnames "$oldc"; oms="$ms"; }
     s1=done; s2=done; s3=done; s4=done; s5=done; s6=wait; s7=wait; d4=""; d6=""
     if [ "$stage" = switch ]; then
       schhaskeys "$m" || s1=todo
@@ -2264,7 +2618,7 @@ presignfile() {
   local f="$1" n="$2" rel="$3" kb="$4" m="$5" q="$6" t chk v rv k kn
   if [ ! -f "$f" ]; then say fail "$n: not found"; psbad=1; return; fi
   ftype "$f"; t="$ft"
-  if [ "$t" = "none" ]; then say fail "$n: SIGMON signs shell-style (#) files and web pages (.asp/.htm/.html) only"; psbad=1; return; fi
+  if [ "$t" = "none" ]; then say fail "$n: $typesonly"; psbad=1; return; fi
   if ! tr -d '\000' < "$f" | cmp -s - "$f"; then say fail "$n: holds binary data; SIGMON signs text files only"; psbad=1; return; fi
   if [ "$(tr -dc '\r' < "$f" | wc -c)" -ne 0 ]; then say fail "$n: has CRLF line endings; convert to LF first"; psbad=1; else say ok "$n: LF line endings"; fi
   chk="$(syntaxcmd "$f")"
@@ -2289,7 +2643,7 @@ presignfile() {
       done
     fi
   fi
-  mkeypaths "$m"
+  mkeypaths "${m:-$q}"
   [ -f "$rel" ] || return 0
   v="$(fileversion "$f")"; rv="$(fileversion "$rel")"
   if [ -n "$v" ] && [ -n "$rv" ] && [ "$(vercmp "$v" "$rv")" -lt 0 ]; then
@@ -2302,12 +2656,14 @@ presignfile() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# signone $1=source $2=output $3=label $4=key type $5=post-quantum key type or empty signs (post-quantum section first), verifies, tamper-tests and writes one file: 0 PASS, 1 FAIL
+# signone $1=source $2=output $3=label $4=ECDSA/RSA key type or empty $5=post-quantum key type or empty signs (post-quantum section first), verifies, tamper-tests and writes one file: 0 PASS, 1 FAIL
 
 signone() {
-  local src="$1" out="$2" n="$3" m="$4" q="$5" t d tmp now v sl chk rc pass qpass mkc mpc tag
-  mkeypaths "$m"; mkc="$mk"; mpc="$mp"
-  eval "pass=\${signpass_$m:-}"
+  local src="$1" out="$2" n="$3" m="$4" q="$5" t d tmp now v sl chk rc pass="" qpass mkc="" mpc="" tag="" last hfp hpq
+  if [ -n "$m" ]; then
+    mkeypaths "$m"; mkc="$mk"; mpc="$mp"
+    eval "pass=\${signpass_$m:-}"
+  fi
   ftype "$src"; t="$ft"
   mkwork
   d="$work/s.$$"
@@ -2319,7 +2675,8 @@ signone() {
   v="$(fileversion "$src")"
   sl="$now UTC${v:+ (v$v)}"
   if [ "$t" = "html" ]; then echo "<!-- Signed: $sl -->" >> "$d/body"; else echo "#Signed: $sl" >> "$d/body"; fi
-  tr -d '\r' < "$mpc" > "$d/keys.pem"
+  : > "$d/keys.pem"
+  [ -n "$m" ] && tr -d '\r' < "$mpc" >> "$d/keys.pem"
   if [ -n "$q" ]; then
     mkeypaths "$q"
     eval "qpass=\${signpass_$q:-}"
@@ -2340,37 +2697,46 @@ signone() {
     mv -f "$d/body2" "$d/body"
     say ok "$n: signed with $(mshort "$q") ($(wc -c < "$d/pqsig" | tr -d ' ') byte signature)"
   fi
-  if ! printf '%s\n' "$pass" | ossl dgst -"$(mdigest "$m")" -sign "$mkc" -passin stdin $(msignargs "$m") -out "$d/sig" "$d/body" >/dev/null 2>&1; then
-    say fail "$n: openssl could not sign with $(mshort "$m") (ECDSA needs OpenSSL 3.2 or later, for deterministic signatures)"
-    rm -rf "$d"; return 1
+  if [ -n "$m" ]; then
+    if ! printf '%s\n' "$pass" | ossl dgst -"$(mdigest "$m")" -sign "$mkc" -passin stdin $(msignargs "$m") -out "$d/sig" "$d/body" >/dev/null 2>&1; then
+      say fail "$n: openssl could not sign with $(mshort "$m") (ECDSA needs OpenSSL 3.2 or later, for deterministic signatures)"
+      rm -rf "$d"; return 1
+    fi
+    {
+      cat "$d/body"
+      [ "$t" = "html" ] && echo "<!--"
+      echo "$sigbegin"
+      ossl base64 -in "$d/sig" | tr -d '\r' | sed 's/^/#/'
+      echo "$sigend"
+      [ "$t" = "html" ] && echo "-->"
+    } > "$tmp"
+    say ok "$n: signed with $(mshort "$m") ($(wc -c < "$d/sig" | tr -d ' ') byte signature, $sl)"
+  else
+    cp "$d/body" "$tmp"
+    say ok "$n: signed with $(mshort "$q") alone ($sl)"
   fi
-  {
-    cat "$d/body"
-    [ "$t" = "html" ] && echo "<!--"
-    echo "$sigbegin"
-    ossl base64 -in "$d/sig" | tr -d '\r' | sed 's/^/#/'
-    echo "$sigend"
-    [ "$t" = "html" ] && echo "-->"
-  } > "$tmp"
-  say ok "$n: signed with $(mshort "$m") ($(wc -c < "$d/sig" | tr -d ' ') byte signature, $sl)"
   verifyfile "$tmp" "$t" "$d/keys.pem"
   rc=$?
+  hfp="$vfp"; hpq="$vpqfp"
   [ "$rc" -eq 0 ] && [ -n "$q" ] && [ "$vpq" != "0" ] && rc=1
-  if [ "$rc" -eq 0 ]; then say ok "$n: verifies with the public key$([ -n "$q" ] && echo "s") (key $(echo "$vfp" | cut -c1-16)...$([ -n "$q" ] && echo ", $(mshort "$q") key $(echo "$vpqfp" | cut -c1-16)..."))"
+  [ "$rc" -eq 0 ] && [ -n "$m" ] && [ "$vcl" != "0" ] && rc=1
+  if [ "$rc" -eq 0 ] && [ -n "$m" ]; then say ok "$n: verifies with the public key$([ -n "$q" ] && echo "s") (key $(echo "$vfp" | cut -c1-16)...$([ -n "$q" ] && echo ", $(mshort "$q") key $(echo "$vpqfp" | cut -c1-16)..."))"
+  elif [ "$rc" -eq 0 ]; then say ok "$n: verifies with the public key ($(mshort "$q") key $(echo "$vpqfp" | cut -c1-16)...)"
   else say fail "$n: does not verify (code $rc)"; rm -rf "$d"; return 1; fi
   chk="$(syntaxcmd "$src")"
   if [ -n "$chk" ]; then
     if $chk "$tmp" >/dev/null 2>&1; then say ok "$n: signed copy passes $chk"; else say fail "$n: signed copy fails $chk"; rm -rf "$d"; return 1; fi
   fi
+  last="$sigend"; [ -z "$m" ] && last="#-----END $tag SIGNATURE-----"
   if [ "$t" = "hash" ]; then
-    if [ "$(tail -n 1 "$tmp")" = "$sigend" ]; then say ok "$n: the signature block is the last thing in the file, as checkers require"
+    if [ "$(tail -n 1 "$tmp")" = "$last" ]; then say ok "$n: the signature block is the last thing in the file, as checkers require"
     else say fail "$n: something follows the signature block"; rm -rf "$d"; return 1; fi
   fi
   tampercopy "$tmp" "$d/tampered" "$t"
   verifyfile "$d/tampered" "$t" "$d/keys.pem"
   rc=$?
-  if [ "$rc" -eq 1 ] && [ "$vcl" = "1" ] && { [ -z "$q" ] || [ "$vpq" = "1" ]; }; then
-    if [ -n "$q" ]; then say ok "$n: a copy with one character changed reads BAD for both signatures, as it should"
+  if [ "$rc" -eq 1 ] && { [ -z "$m" ] || [ "$vcl" = "1" ]; } && { [ -z "$q" ] || [ "$vpq" = "1" ]; }; then
+    if [ -n "$q" ] && [ -n "$m" ]; then say ok "$n: a copy with one character changed reads BAD for both signatures, as it should"
     else say ok "$n: a copy with one character changed reads BAD, as it should"; fi
   else say fail "$n: a tampered copy did not read BAD"; rm -rf "$d"; return 1; fi
   mkdir -p "$(dirname "$out")"
@@ -2379,6 +2745,9 @@ signone() {
   fi
   if ! cmp -s "$tmp" "$out"; then say fail "$n: the written copy differs from the verified one"; rm -rf "$d"; return 1; fi
   say ok "$n: written to $out"
+  sl="$(signedline "$out")"; v="$(fileversion "$src")"
+  [ -n "$m" ] && keyhistory "${sl%% UTC*}" "$n" "$v" "$m" "$hfp"
+  [ -n "$q" ] && keyhistory "${sl%% UTC*}" "$n" "$v" "$q" "$hpq"
   rm -rf "$d"
   return 0
 }
@@ -2389,7 +2758,7 @@ signone() {
 signready() {
   needcfg || return 1
   mkeypaths "$1"
-  if ! mhaskey "$1"; then say fail "No $(mshort "$1") key yet ($mk). Step 1 of a project's release makes it, or Tools, Make a key."; return 1; fi
+  if ! mhaskey "$1"; then say fail "No $(mshort "$1") key yet ($mk). Step 1 of a project's release makes it, or Keys (k), Add a key."; return 1; fi
   keydirsafe "$keydir"
 }
 
@@ -2423,7 +2792,7 @@ switchnow() {
   local oldc
   schparts "$p_method"; oldc="$sc"
   p_oldmethod=""; p_oldsince=""
-  case " $(schkeys "$p_nextmethod") " in *" $oldc "*) ;; *) p_oldmethod="$oldc" ;; esac
+  [ -n "$oldc" ] && case " $(schkeys "$p_nextmethod") " in *" $oldc "*) ;; *) p_oldmethod="$oldc" ;; esac
   p_method="$p_nextmethod"; p_nextmethod=""; saveproject
   putkeysproject
 }
@@ -2503,12 +2872,14 @@ signproject() {
 
 signrun() {
   local f fails=0 out rc
+  local psl
   projsignkeys
-  signready "$ps_c" || return 1
+  psl="$(mshort "$(schjoin "$ps_c" "$ps_q")")"
+  if [ -n "$ps_c" ]; then signready "$ps_c" || return 1; fi
   if [ -n "$ps_q" ]; then signready "$ps_q" || return 1; fi
-  heading "Checking the files, signing with $(mshort "$ps_c")${ps_q:+ + $(mshort "$ps_q")}"
+  heading "Checking the files, signing with $psl"
   if [ -n "$p_nextmethod" ]; then
-    hl "A bridge release: still signed with $(mshort "$ps_c"), which copies of your last release accept, and carrying the keys of"
+    hl "A bridge release: still signed with $(mshort "$p_method"), which copies of your last release accept, and carrying the keys of"
     hl "$(mshort "$p_nextmethod"), so the release after the switch is accepted too."
   fi
   psbad=0; pswarn=0
@@ -2524,11 +2895,11 @@ signrun() {
   if [ "$psbad" -eq 1 ]; then echo ""; say fail "Fix the items above, then sign again. Nothing was written."; return 1; fi
   if [ "$pswarn" -eq 1 ] && ! askyn "  Sign anyway?"; then return 1; fi
   echo ""
-  unlockkey "$ps_c" || { say fail "Key not unlocked. Nothing was written."; return 1; }
-  if [ -n "$ps_q" ]; then echo ""; unlockkey "$ps_q" || { say fail "Key not unlocked. Nothing was written."; return 1; }; fi
+  if [ -n "$ps_c" ]; then unlockkey "$ps_c" || { say fail "Key not unlocked. Nothing was written."; return 1; }; fi
+  if [ -n "$ps_q" ]; then [ -n "$ps_c" ] && echo ""; unlockkey "$ps_q" || { say fail "Key not unlocked. Nothing was written."; return 1; }; fi
   echo ""
   for f in "$@"; do
-    signone "$p_sourcedir/$f" "$p_releasedir/$f" "$f" "$ps_c" "$ps_q" || fails=$((fails + 1))
+    sigproj="$p_name"; signone "$p_sourcedir/$f" "$p_releasedir/$f" "$f" "$ps_c" "$ps_q" || fails=$((fails + 1))
     echo ""
   done
   [ "$fails" -eq 0 ] && oldkeynote
@@ -2542,6 +2913,7 @@ signsingle() {
   local f d out rc m="$3"
   f="$(normpath "$1")"
   [ -f "$f" ] || { say fail "$f not found."; return 1; }
+  ftype "$f"; [ "$ft" = "none" ] && { say fail "$(basename "$f"): $typesonly. Nothing was written."; return 1; }
   f="$(cd "$(dirname "$f")" && pwd)/$(basename "$f")"
   d="$2"; [ -n "$d" ] || d="$(dirname "$f")/release"
   d="$(normpath "$d")"
@@ -2550,9 +2922,9 @@ signsingle() {
   [ "$d" = "$(dirname "$f")" ] && { say fail "Pick an output folder other than the file's own, so the working copy stays unsigned."; return 1; }
   [ -n "$m" ] || m="$(schemeswithkeys | cut -d' ' -f1)"
   [ -n "$m" ] || m="ecdsa"
-  svalid "$m" || { say fail "Unknown signing method $m (use: $schemelist)."; return 1; }
+  svalid "$m" || { say fail "Unknown signing method $m (use an ECDSA/RSA type, one plus a post-quantum type, or a post-quantum type: $classiclist, ecdsa384+mldsa87, $pqlist)."; return 1; }
   schparts "$m"
-  signready "$sc" || return 1
+  if [ -n "$sc" ]; then signready "$sc" || return 1; schparts "$m"; fi
   if [ -n "$sq" ]; then signready "$sq" || return 1; schparts "$m"; fi
   out="$d/$(basename "$f")"
   heading "Checking $f, signing with $(mlabel "$m")"
@@ -2561,10 +2933,10 @@ signsingle() {
   if [ "$psbad" -eq 1 ]; then echo ""; say fail "Fix the items above, then sign again. Nothing was written."; return 1; fi
   if [ "$pswarn" -eq 1 ] && ! askyn "  Sign anyway?"; then return 1; fi
   echo ""
-  unlockkey "$sc" || { say fail "Key not unlocked. Nothing was written."; return 1; }
-  if [ -n "$sq" ]; then echo ""; unlockkey "$sq" || { say fail "Key not unlocked. Nothing was written."; return 1; }; fi
+  if [ -n "$sc" ]; then unlockkey "$sc" || { say fail "Key not unlocked. Nothing was written."; return 1; }; fi
+  if [ -n "$sq" ]; then [ -n "$sc" ] && echo ""; unlockkey "$sq" || { say fail "Key not unlocked. Nothing was written."; return 1; }; fi
   echo ""
-  signone "$f" "$out" "$(basename "$f")" "$sc" "$sq"
+  sigproj=""; signone "$f" "$out" "$(basename "$f")" "$sc" "$sq"
   rc=$?
   echo ""
   finishsign "$rc" "$d"
@@ -2585,7 +2957,7 @@ vsignfile() {
   [ -f "$f" ] || { say fail "$f not found."; return 1; }
   keys="$(schemeswithkeys)"
   case "$keys" in
-    "") say fail "No key yet. Your first project makes one (n on the main menu), or Tools, Make a key."; return 1 ;;
+    "") say fail "No key yet. Your first project makes one (n on the main menu), or Keys (k), Add a key."; return 1 ;;
     *" "*) m="$(askmethod "$(echo "$keys" | cut -d' ' -f1)" "" "$keys")" || return 1 ;;
     *) m="$keys"; hl "Signing method: $(mlabel "$m") (the only key you have)." ;;
   esac
@@ -2613,13 +2985,13 @@ vverify() {
     set -- $f
   fi
   mkwork
-  keys="$work/vkeys.pem"
+  keys="$work/verifykeys.pem"
   everykey "$keys"
   for f in "$@"; do
     f="$(normpath "$f")"
     if [ ! -f "$f" ]; then say fail "$f not found."; worst=1; continue; fi
     ftype "$f"; t="$ft"
-    if [ "$t" = "none" ]; then say fail "$f: not a format SIGMON signs"; worst=1; continue; fi
+    if [ "$t" = "none" ]; then say fail "$f: $typesonly"; worst=1; continue; fi
     verifyfile "$f" "$t" "$keys"
     rc=$?
     case "$rc" in
@@ -2654,9 +3026,9 @@ releasepubkeys()
 }
 @@PART check
 # ===== Release signature: update check (added by SIGMON v@VER@) =====
-# releasesigverify <file> sh|asp checks a downloaded copy: 0 genuine, 1 altered (refuse it), 2 no openssl, 3 unsigned, 4 no key
+# releasesigverify <file> sh|asp checks a downloaded copy: 0 genuine, 1 altered (refuse it), 2 can't check here, 3 unsigned, 4 no key
 
-relsigopensslpaths="/usr/sbin/openssl /usr/bin/openssl /opt/bin/openssl"  # where to look for openssl (any version checks ECDSA and RSA-PSS; one with ML-DSA-87, 3.5+, is preferred)
+relsigopensslpaths="/usr/sbin/openssl /usr/bin/openssl /opt/bin/openssl"  # where to look for openssl (any version checks ECDSA and RSA-PSS; one with ML-DSA/SLH-DSA, 3.5+, is preferred)
 
 # -------------------------------------------------------------------------------------------------------------------------
 # relsigopenssl prints the first openssl found for the release signature check
@@ -2672,83 +3044,91 @@ relsigopenssl()
 
 @@PART verify
 # -------------------------------------------------------------------------------------------------------------------------
-# releasesigverify $1=file $2=sh|asp [$3=key file] returns 0 valid, 1 not valid, 2 no openssl, 3 no signature, 4 no key; an ML-DSA-87 key is required to match where openssl can read it
+# releasesigverify $1=file $2=sh|asp [$3=key file] returns 0 valid, 1 not valid, 2 can't check here, 3 no signature, 4 no key; a post-quantum key is required to match where openssl can read it
 
 releasesigverify()
 {
-  local f="$1" t="$2" keys="$3" o b n start d="/tmp/relsig.$$" i k kind dg po rc=1 pq=0 pe pb ps
-  relsigfp=""; relsigpqfp=""; relsigpq=0; relsigsigned=""; relsigerr=""
+  local f="$1" t="$2" keys="$3" o b n e last start d="/tmp/relsig.$$" i k kind tag kt txt dg po rc=1 h=0 clok=0 pqt=0 pb ps ok=1
+  relsigfp=""; relsigpqfp=""; relsigpq=0; relsigpqkind=""; relsigsigned=""; relsigerr=""
   rm -rf "$d"
   mkdir -p "$d" || { relsigerr="could not create $d"; return 1; }
   if [ -z "$keys" ]; then keys="$d/keys"; @KEYFN@ > "$keys"; fi
   grep -q '^-----BEGIN PUBLIC KEY-----$' "$keys" 2>/dev/null || { relsigerr="this copy holds no release key"; rm -rf "$d"; return 4; }
+  case "$t" in asp|htm|html) h=1 ;; esac
   n="$(grep -n '^#-----BEGIN SIGNATURE-----$' "$f" 2>/dev/null | head -n 1 | cut -d: -f1)"
-  [ -n "$n" ] || { relsigerr="it has no release signature"; rm -rf "$d"; return 3; }
+  last="$(grep -c '' "$f" 2>/dev/null)"
+  if [ -n "$n" ]; then e=$((n - 1 - h)); else e="${last:-0}"; fi
+  if [ "$h" -eq 1 ] && [ "$e" -ge 1 ]; then [ "$(sed -n "${e}p" "$f")" = "-->" ] && e=$((e - 1)) || e=0; fi
+  tag=""; [ "$e" -ge 1 ] && tag="$(sed -n "${e}p" "$f" | sed -n 's/^#-----END \([A-Za-z0-9-]*\) SIGNATURE-----$/\1/p')"
+  [ -n "$n" ] || [ -n "$tag" ] || { relsigerr="it has no release signature"; rm -rf "$d"; return 3; }
   o="$(relsigopenssl)" || { relsigerr="no openssl here can check it"; rm -rf "$d"; return 2; }
   for b in $relsigopensslpaths; do
-    [ -x "$b" ] && "$b" list -signature-algorithms 2>/dev/null | grep -q 'ML-DSA-87' && { o="$b"; break; }
+    [ -x "$b" ] && "$b" list -signature-algorithms 2>/dev/null | grep -qF -- "${tag:-ML-DSA-}" && { o="$b"; break; }
   done
-  start="$n"
-  case "$t" in asp|htm|html) start=$((n - 1)) ;; esac
   relsigerr="its signature block is damaged or followed by other content"
-  if [ "$start" -ge 1 ]; then
-    head -n "$((start - 1))" "$f" > "$d/body"
-    tail -n "+$start" "$f" > "$d/block"
-    case "$t" in
-      asp|htm|html) [ "$(head -n 1 "$d/block")" = "<!--" ] && [ "$(tail -n 1 "$d/block")" = "-->" ] && sed '1d;$d' "$d/block" > "$d/inner" ;;
-      *) cp "$d/block" "$d/inner" ;;
-    esac
-    if [ -s "$d/inner" ] && ! grep -qv '^#' "$d/inner" && [ "$(tail -n 1 "$d/inner")" = "#-----END SIGNATURE-----" ] && cat "$d/body" "$d/block" | cmp -s - "$f"; then
-      sed '1d;$d;s/^#//' "$d/inner" | "$o" base64 -d > "$d/sig" 2>/dev/null
-      awk -v d="$d" '/^-----BEGIN PUBLIC KEY-----$/ { c++ } c { print > (d "/k" c) }' "$keys"
-      cp "$d/body" "$d/pqbody"
-      pe="$(grep -c '' "$d/body")"
-      case "$t" in asp|htm|html) [ "$(sed -n "${pe}p" "$d/body")" = "-->" ] && pe=$((pe - 1)) || pe=0 ;; esac
-      if [ "$pe" -ge 1 ] && [ "$(sed -n "${pe}p" "$d/body")" = "#-----END ML-DSA-87 SIGNATURE-----" ]; then
-        pb="$(head -n "$pe" "$d/body" | grep -n '^#-----BEGIN ML-DSA-87 SIGNATURE-----$' | tail -n 1 | cut -d: -f1)"
-        ps="${pb:-0}"
-        case "$t" in asp|htm|html) [ "$ps" -gt 1 ] && [ "$(sed -n "$((ps - 1))p" "$d/body")" = "<!--" ] && ps=$((ps - 1)) || ps=0 ;; esac
-        if [ "$ps" -ge 1 ] && ! sed -n "${pb},${pe}p" "$d/body" | grep -qv '^#'; then
-          head -n "$((ps - 1))" "$d/body" > "$d/pqbody"
-          sed -n "$((pb + 1)),$((pe - 1))p" "$d/body" | sed 's/^#//' | "$o" base64 -d > "$d/pqsig" 2>/dev/null
-        fi
-      fi
-      relsigerr="its signature does not match: it was changed after signing, or was not signed with the release key"
-      for i in 1 2 3 4 5 6 7 8; do
-        k="$d/k$i"
-        [ -s "$k" ] || break
-        case "$("$o" pkey -pubin -in "$k" -text -noout 2>/dev/null)" in
-          *ML-DSA-87*) kind=mldsa87 ;;
-          *Modulus*) kind=rsa ;;
-          *P-384*|*secp384r1*) kind=p384 ;;
-          *) kind=ec ;;
-        esac
-        if [ "$kind" = "mldsa87" ]; then
-          pq=1
-          if [ "$relsigpq" != "1" ] && [ -s "$d/pqsig" ] && "$o" pkeyutl -verify -pubin -inkey "$k" -rawin -in "$d/pqbody" -sigfile "$d/pqsig" >/dev/null 2>&1; then
-            relsigpq=1
-            relsigpqfp="$("$o" pkey -pubin -in "$k" -outform DER 2>/dev/null | "$o" dgst -sha256 2>/dev/null | tr -d '\r' | sed 's/.*= *//')"
-          fi
-          continue
-        fi
-        [ "$rc" -eq 0 ] && continue
-        dg="sha256"; po=""
-        [ "$kind" = "p384" ] && dg="sha384"
-        [ "$kind" = "rsa" ] && po="-sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:32"
-        if [ -s "$d/sig" ] && "$o" dgst -"$dg" -verify "$k" $po -signature "$d/sig" "$d/body" >/dev/null 2>&1; then
-          rc=0
-          relsigfp="$("$o" pkey -pubin -in "$k" -outform DER 2>/dev/null | "$o" dgst -sha256 2>/dev/null | tr -d '\r' | sed 's/.*= *//')"
-        fi
-      done
-      if [ "$rc" -eq 0 ] && [ "$pq" -eq 1 ] && [ "$relsigpq" != "1" ]; then
-        rc=1; relsigfp=""
-        relsigerr="its post-quantum (ML-DSA-87) signature is missing or does not match"
-      fi
-      if [ "$rc" -eq 0 ]; then
-        relsigerr=""
-        relsigsigned="$(tail -n 1 "$d/pqbody" | tr -d '\r' | sed -n 's/^#Signed: \(.*\)$/\1/p; s/^<!-- Signed: \(.*\) -->$/\1/p')"
+  : > "$d/body"
+  if [ -n "$n" ]; then
+    start=$((n - h)); ok=0
+    if [ "$start" -ge 1 ]; then
+      head -n "$((start - 1))" "$f" > "$d/body"
+      tail -n "+$start" "$f" > "$d/block"
+      if [ "$h" -eq 1 ]; then [ "$(head -n 1 "$d/block")" = "<!--" ] && [ "$(tail -n 1 "$d/block")" = "-->" ] && sed '1d;$d' "$d/block" > "$d/inner"; else cp "$d/block" "$d/inner"; fi
+      if [ -s "$d/inner" ] && ! grep -qv '^#' "$d/inner" && [ "$(tail -n 1 "$d/inner")" = "#-----END SIGNATURE-----" ] && cat "$d/body" "$d/block" | cmp -s - "$f"; then
+        sed '1d;$d;s/^#//' "$d/inner" | "$o" base64 -d > "$d/sig" 2>/dev/null
+        [ -s "$d/sig" ] && ok=1
       fi
     fi
+  fi
+  cp "$d/body" "$d/pqbody"
+  if [ "$ok" -eq 1 ] && [ -n "$tag" ]; then
+    ok=0
+    pb="$(head -n "$e" "$f" | grep -n "^#-----BEGIN $tag SIGNATURE-----\$" | tail -n 1 | cut -d: -f1)"
+    ps="${pb:-0}"
+    if [ "$h" -eq 1 ]; then [ "$ps" -gt 1 ] && [ "$(sed -n "$((ps - 1))p" "$f")" = "<!--" ] && ps=$((ps - 1)) || ps=0; fi
+    if [ "$ps" -ge 1 ] && ! sed -n "${pb},${e}p" "$f" | grep -qv '^#'; then
+      head -n "$((ps - 1))" "$f" > "$d/pqbody"
+      sed -n "$((pb + 1)),$((e - 1))p" "$f" | sed 's/^#//' | "$o" base64 -d > "$d/pqsig" 2>/dev/null
+      [ -s "$d/pqsig" ] && ok=1
+    fi
+  fi
+  if [ "$ok" -eq 1 ]; then
+    awk -v d="$d" '/^-----BEGIN PUBLIC KEY-----$/ { c++ } c { print > (d "/k" c) }' "$keys"
+    relsigerr="its signature does not match: it was changed after signing, or was not signed with the release key"
+    for i in 1 2 3 4 5 6 7 8; do
+      k="$d/k$i"
+      [ -s "$k" ] || break
+      txt="$("$o" pkey -pubin -in "$k" -text -noout 2>/dev/null)" || continue
+      case "$txt" in
+        ML-DSA-*|SLH-DSA-*) kind=pq; kt="${txt%% *}" ;;
+        *Modulus*) kind=rsa ;;
+        *P-384*|*secp384r1*) kind=p384 ;;
+        *P-521*|*secp521r1*) kind=p521 ;;
+        *) kind=ec ;;
+      esac
+      if [ "$kind" = "pq" ]; then
+        pqt=1
+        if [ "$relsigpq" != "1" ] && [ "$kt" = "$tag" ] && [ -s "$d/pqsig" ] && "$o" pkeyutl -verify -pubin -inkey "$k" -rawin -in "$d/pqbody" -sigfile "$d/pqsig" >/dev/null 2>&1; then
+          relsigpq=1; relsigpqkind="$kt"
+          relsigpqfp="$("$o" pkey -pubin -in "$k" -outform DER 2>/dev/null | "$o" dgst -sha256 2>/dev/null | tr -d '\r' | sed 's/.*= *//')"
+        fi
+        continue
+      fi
+      [ "$clok" -eq 1 ] || [ ! -s "$d/sig" ] && continue
+      dg="sha256"; po=""
+      [ "$kind" = "p384" ] && dg="sha384"
+      [ "$kind" = "p521" ] && dg="sha512"
+      [ "$kind" = "rsa" ] && po="-sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:32"
+      if "$o" dgst -"$dg" -verify "$k" $po -signature "$d/sig" "$d/body" >/dev/null 2>&1; then
+        clok=1
+        relsigfp="$("$o" pkey -pubin -in "$k" -outform DER 2>/dev/null | "$o" dgst -sha256 2>/dev/null | tr -d '\r' | sed 's/.*= *//')"
+      fi
+    done
+    if [ -n "$n" ] && [ "$clok" -ne 1 ]; then rc=1
+    elif [ "$pqt" -eq 1 ] && [ "$relsigpq" != "1" ]; then rc=1; relsigerr="its post-quantum signature is missing or does not match"
+    elif [ -z "$n" ] && [ "$relsigpq" != "1" ]; then rc=2; relsigerr="its only signature is post-quantum ($tag), which needs OpenSSL 3.5 or later"
+    else rc=0; relsigerr=""; [ -n "$n" ] || relsigfp="$relsigpqfp"; fi
+    [ "$rc" -eq 0 ] || { relsigfp=""; relsigpqfp=""; relsigpq=0; relsigpqkind=""; }
+    [ "$rc" -eq 0 ] && relsigsigned="$(tail -n 1 "$d/pqbody" | tr -d '\r' | sed -n 's/^#Signed: \(.*\)$/\1/p; s/^<!-- Signed: \(.*\) -->$/\1/p')"
   fi
   rm -rf "$d"
   return "$rc"
@@ -2826,7 +3206,7 @@ vsetup() {
   echo ""
   hl "SIGMON keeps its settings and project list in $sigmonhome. Your keys go in a folder you choose now:"
   hl "  - keep it outside any git repository or synced folder, so the private key is never published by mistake;"
-  hl "  - back it up somewhere offline, such as a USB stick (Tools, Back up keys)."
+  hl "  - back it up somewhere offline, such as a USB stick (Keys, Back up keys)."
   hl "If you already have a key pair from another tool, enter its folder: SIGMON offers to keep using it."
   echo ""
   choosekeydir
@@ -2841,11 +3221,13 @@ vgenerate() {
   keydirsafe "$keydir" || return 1
   heading "Make a key"
   hl "A project's first release makes the keys it needs (step 1). Use this to make a key of another type in advance."
-  hl "One key pair per type serves all of your projects. ML-DSA-87 signs only beside an ECDSA P-384 key."
-  m="$(askmethod "$(for x in $methodlist; do mhaskey "$x" || { echo "$x"; break; }; done)")" || return 1
+  hl "One key pair per type serves all of your projects. Pick the family, then the level. A post-quantum key (ML-DSA or SLH-DSA)"
+  hl "signs beside an ECDSA/RSA key, or alone; copies of your script check it only with OpenSSL 3.5 or later."
+  echo ""
+  m="$(askkeytype "$(for x in $methodlist; do mhaskey "$x" || { echo "$x"; break; }; done)" "" any)" || return 1
   mkeypaths "$m"
   if [ -f "$mk" ]; then
-    say fail "You already have a $(mshort "$m") key ($mk). It is never overwritten here; use Change a key (k) to replace it."
+    say fail "You already have a $(mshort "$m") key ($mk). It is never overwritten here; use Change a key (c) to replace it."
     return 1
   fi
   echo ""
@@ -2855,7 +3237,7 @@ vgenerate() {
   say ok "Public key:  $mp"
   printf "        Fingerprint: ${CGreen}%s${CClear}\n" "$(pubfingerprint "$mp")"
   echo ""
-  hl "Next: back the key up (Tools, Back up keys) and write the fingerprint down."
+  hl "Next: back the key up (Keys, Back up keys) and write the fingerprint down."
   echo ""
   [ -n "$(projectnames)" ] && askyn "  Write the public key into the key block of every project using $(mshort "$m") now?" && putkeysall "$m"
   return 0
@@ -2885,26 +3267,493 @@ vfingerprint() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# vbackup copies every key file (encrypted private keys, public keys, waiting next pairs) to a backup folder
+# vbackup copies the key files to a backup folder: everything (encrypted private keys, public keys, waiting pairs) or public keys only
 
 vbackup() {
-  local d m f n=0
+  local d m f n=0 what
   needcfg || return 1
   [ -n "$(methodswithkeys)" ] || { say fail "No key yet."; return 1; }
   heading "Back up keys"
   hl "Copies your key files to another folder, such as a USB stick. The private keys stay encrypted with your passphrase."
   hl "Losing them means you can't sign with them again; a new key makes users' update checks start over."
+  echo ""
+  printf "    ${CGreen}(1)${CClear} Everything: private and public keys, and any new key waiting to take over (a full backup)\n"
+  printf "    ${CGreen}(2)${CClear} Public keys only: safe to share, for example to publish or to give a checking tool\n"
+  blank
+  printf "  Back up what (1-2, Enter=cancel): "
+  read -r what || return 1
+  case "$what" in 1|2) ;; *) say info "Nothing copied."; return 1 ;; esac
   d="$(askfolder "Backup folder" "" 0)" || return 1
   for m in $methodlist; do
     mkeypaths "$m"
     for f in "$mk" "$mp" "$mnk" "$mnp"; do
       [ -f "$f" ] || continue
+      [ "$what" = "2" ] && case "$f" in *.key) continue ;; esac
       cp "$f" "$d/" && cmp -s "$f" "$d/$(basename "$f")" || { say fail "Copying $f failed."; return 1; }
       n=$((n + 1))
     done
   done
-  say ok "$n key file(s) copied to $d."
+  if [ "$what" = "1" ]; then say ok "$n key file(s) copied to $d."; else say ok "$n public key file(s) copied to $d (no private keys)."; fi
   for m in $methodlist; do mhaskey "$m" && say info "Write down the $(mshort "$m") fingerprint too: $(pubfingerprint "$mp")"; done
+  return 0
+}
+
+# ===== Keys: which are in use, their details, and their upkeep =====
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# keysetfiles prints every file of the key set in use, one per line: each type's pair and waiting pair, then its retired copies
+
+keysetfiles() {
+  local m s f
+  for m in $methodlist; do
+    mkeypaths "$m"
+    for f in "$mk" "$mp" "$mnk" "$mnp"; do [ -f "$f" ] && printf '%s\n' "$f"; done
+  done
+  for m in $methodlist; do
+    msuffixv "$m"; s="$msx"
+    for f in "$keydir/retired/$keyname$s"-[0-9]* "$keydir/retired/$keyname$s"-lost-* "$keydir/retired/$keyname$s"-cancelled-* "$keydir/retired/$keyname$s"-deleted-*; do
+      [ -f "$f" ] && printf '%s\n' "$f"
+    done
+  done
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# keyroles $1=key type sets kr to what each project uses the key for (MYSCRIPT: signs now; OTHER: switch target), empty when none
+
+keyroles() {
+  local n r
+  kr=""
+  for n in $(projectnames); do
+    loadproject "$n" >/dev/null 2>&1 || continue
+    r=""
+    schparts "$p_method"
+    if [ "$sc" = "$1" ] || [ "$sq" = "$1" ]; then r="signs now"
+    elif [ -n "$p_nextmethod" ]; then projsignkeys; [ "$ps_q" = "$1" ] && r="signs the bridge releases"; fi
+    if [ -n "$p_nextmethod" ]; then
+      schparts "$p_nextmethod"
+      { [ "$sc" = "$1" ] || [ "$sq" = "$1" ]; } && r="${r:+$r, }switch target"
+    fi
+    [ "$p_oldmethod" = "$1" ] && r="${r:+$r, }old key kept in the key block"
+    [ -n "$r" ] && kr="${kr:+$kr; }$n: $r"
+  done
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# keyhistory $1=date $2=file $3=version $4=key type $5=fingerprint adds a signed file to the signing history
+
+keyhistory() {
+  [ -n "$5" ] || return 0
+  mkdir -p "$sigmonhome" 2>/dev/null || return 0
+  printf '%s|%s|%s|%s|%s|%s\n' "$1" "$sigproj" "$2" "$3" "$4" "$5" >> "$historyfile"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# keysignote $1=fingerprint $2=date $3=what keeps the newest signing seen for that key in lsk_<start of its fingerprint>
+
+keysignote() {
+  local k o
+  [ -n "$1" ] && [ -n "$2" ] || return 0
+  k="lsk_$(printf '%.16s' "$1" | tr -c 'A-Za-z0-9' '_')"
+  eval "o=\${$k:-}"
+  if [ -z "$o" ] || [ "$(expr "x$2" \> "x${o%%|*}")" = "1" ]; then eval "$k=\"\$2|\$3\""; fi
+  case " $lskeys " in *" $k "*) ;; *) lskeys="$lskeys $k" ;; esac
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# keysigscan finds each key's newest signing: the signing history, and each project's release copies checked with every key
+
+keysigscan() {
+  local k d n f v t sl kt fp ks
+  for k in $lskeys; do unset "$k"; done
+  lskeys=""
+  if [ -f "$historyfile" ]; then
+    while IFS='|' read -r d n f v kt fp; do keysignote "$fp" "$d" "${n:+$n, }$f${v:+ v$v}"; done < "$historyfile"
+  fi
+  mkwork
+  ks="$work/everykey.pem"
+  everykey "$ks"
+  [ -s "$ks" ] || return 0
+  for n in $(projectnames); do
+    loadproject "$n" >/dev/null 2>&1 || continue
+    [ -n "$p_releasedir" ] || continue
+    for f in $p_files; do
+      [ -f "$p_releasedir/$f" ] || continue
+      ftype "$f"; t="$ft"; [ "$t" = "none" ] && continue
+      sl="$(signedline "$p_releasedir/$f")"; [ -n "$sl" ] || continue
+      d="${sl%% UTC*}"; v=""
+      case "$sl" in *"(v"*) v="${sl##*(v}"; v="${v%)}" ;; esac
+      verifyfile "$p_releasedir/$f" "$t" "$ks" >/dev/null 2>&1
+      [ "$vcl" = "0" ] && keysignote "$vfp" "$d" "$n, $f${v:+ v$v}"
+      [ "$vpq" = "0" ] && keysignote "$vpqfp" "$d" "$n, $f${v:+ v$v}"
+    done
+  done
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# keyrow $1=number $2=key type prints one key's entry: type, strength and date made, fingerprint, files, last signing and its use
+
+keyrow() {
+  local m="$2" kd b enc k v
+  mkeyinfo "$m"; mnames "$m"; msecbits "$m" > /dev/null
+  kd="$(date -r "$mk" +'%b %d %Y' 2>/dev/null)"
+  b="${mk##*/}"; b="${b%.key}"
+  if head -n 1 "$mk" 2>/dev/null | grep -q 'ENCRYPTED'; then enc="encrypted"; else enc="${CYellow}NOT encrypted${CClear}"; fi
+  printf "    ${CGreen}(%s)${CClear} ${CWhite}%-22s${CClear} %-46s made %s\n" "$1" "$ms" "${msb:+$msb-bit security}${mcat:+, NIST category $mcat}" "${kd:-?}"
+  printf "        ${CDkGray}fingerprint ${CClear} ${CGreen}%s${CClear}\n" "$mfp"
+  printf "        ${CDkGray}files       ${CClear} %b\n" "$b.key (private, $enc), $b.pub (public)"
+  k="lsk_$(printf '%.16s' "$mfp" | tr -c 'A-Za-z0-9' '_')"
+  eval "v=\${$k:-}"
+  if [ -n "$v" ]; then printf "        ${CDkGray}last signed ${CClear} %s UTC, %s\n" "${v%%|*}" "${v#*|}"
+  else printf "        ${CDkGray}last signed ${CClear} ${CDkGray}no signed release found${CClear}\n"; fi
+  keyroles "$m"
+  if [ -n "$kr" ]; then printf "        ${CDkGray}used by     ${CClear} %s\n" "$kr"
+  else printf "        ${CDkGray}used by     ${CClear} ${CDkGray}no project (spare: it can be deleted)${CClear}\n"; fi
+  if [ -f "$mnp" ]; then printf "        ${CDkGray}new key     ${CClear} ${CYellow}waiting to take over (key change, c): %s${CClear}\n" "$(pubfingerprint "$mnp")"; fi
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# vkeys is the Keys screen: every key with its details and use, and the upkeep: add, rename, move, back up, delete, change
+
+vkeys() {
+  local sel m i list n
+  while true; do
+    keycachereset
+    list="$(methodswithkeys)"
+    cls
+    heading "Keys"
+    hl "Key folder: $keydir"
+    hl "Key files named $keyname.* (one key pair per type serves all of your projects; Rename changes the name, Move the folder)."
+    keysigscan
+    echo ""
+    i=0
+    for m in $list; do i=$((i + 1)); keyrow "$i" "$m"; echo ""; done
+    [ "$i" -gt 0 ] || { hl "No keys yet. Add one (a), or start a project (n on the main menu): its step 1 makes the key it needs."; echo ""; }
+    n="$(ls "$keydir"/retired/*.key 2>/dev/null | grep -c .)"
+    [ "$n" -gt 0 ] && { hl "Retired: $n key(s) in $keydir/retired (replaced, cancelled or deleted; kept, never used to sign)."; echo ""; }
+    printf "  ${CGreen}(a)${CClear} Add a key          ${CGreen}(r)${CClear} Rename the key files   ${CGreen}(m)${CClear} Move the key folder   ${CGreen}(b)${CClear} Back up keys\n"
+    printf "  ${CGreen}(d)${CClear} Delete a key       ${CGreen}(f)${CClear} Full public keys       ${CGreen}(c)${CClear} Change a key, step by step   ${CGreen}(e)${CClear} Back\n"
+    blank
+    printf "  Select: "
+    read -r sel || return 0
+    case "$sel" in
+      [Aa]) cls; vgenerate; pausekey ;;
+      [Rr]) cls; vrenamekeys; pausekey ;;
+      [Mm]) cls; vmovekeys; pausekey ;;
+      [Bb]) cls; vbackup; pausekey ;;
+      [Dd]) cls; vdelkey; pausekey ;;
+      [Ff]) cls; vfingerprint; pausekey ;;
+      [Cc]) cls; vkeychange || pausekey ;;
+      [Ee]) return 0 ;;
+      *) say fail "Choose a, r, m, b, d, f, c, or e to go back." ;;
+    esac
+  done
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# vrenamekeys renames every file of the key set in use and saves the new name; the keys themselves don't change, so projects are unaffected
+
+vrenamekeys() {
+  local new old f b nf cnt list
+  needcfg || return 1
+  heading "Rename the key files"
+  list="$(keysetfiles)"
+  [ -n "$list" ] || { say fail "No key files named $keyname.* in $keydir."; return 1; }
+  cnt="$(printf '%s\n' "$list" | grep -c .)"
+  hl "Renames your key files from $keyname.* to a new name. Only the file names change: the keys, their passphrases and their"
+  hl "fingerprints stay the same, so your projects, their key blocks and your users' copies are not affected (projects record"
+  hl "the key type, never a file name). These $cnt file(s) are renamed:"
+  printf '%s\n' "$list" | while IFS= read -r f; do printf "      %s\n" "${f#"$keydir"/}"; done
+  blank
+  printf "  New name (letters, digits, dot, dash, underscore; Enter=cancel): "
+  read -r new || return 1
+  [ -n "$new" ] || { say info "Nothing renamed."; return 1; }
+  checkname "$new" || { say fail "Use letters, digits, dot, dash and underscore only. Nothing renamed."; return 1; }
+  [ "$new" = "$keyname" ] && { say fail "The files are already named $new."; return 1; }
+  case " $(keypairsin "$keydir" | tr '\n' ' ') " in *" $new "*) say fail "$keydir already holds keys named $new. Nothing renamed."; return 1 ;; esac
+  while IFS= read -r f; do
+    b="${f##*/}"; nf="${f%/*}/$new${b#"$keyname"}"
+    [ -e "$nf" ] && { say fail "${nf#"$keydir"/} already exists. Nothing renamed."; return 1; }
+  done <<EOF
+$list
+EOF
+  askyn "  Rename $cnt file(s) from $keyname to $new?" || { say info "Nothing renamed."; return 1; }
+  mkwork
+  : > "$work/renamed"
+  while IFS= read -r f; do
+    b="${f##*/}"; nf="${f%/*}/$new${b#"$keyname"}"
+    if mv "$f" "$nf"; then printf '%s|%s\n' "$f" "$nf" >> "$work/renamed"; else
+      say fail "Could not rename ${f#"$keydir"/}. Putting the files back as they were."
+      while IFS='|' read -r f nf; do mv "$nf" "$f"; done < "$work/renamed"
+      return 1
+    fi
+  done <<EOF
+$list
+EOF
+  old="$keyname"; keyname="$new"
+  savecfg
+  if ! grep -qx "keyname=\"$new\"" "$cfgfile" 2>/dev/null; then
+    say fail "Could not save the new name in $cfgfile. Putting the files back as they were."
+    while IFS='|' read -r f nf; do mv "$nf" "$f"; done < "$work/renamed"
+    keyname="$old"; savecfg; return 1
+  fi
+  say ok "$cnt file(s) renamed. SIGMON now uses the keys named $new.*."
+  hl "Your projects need nothing: their key blocks hold the same public keys. Older backups hold the same keys under the old"
+  hl "name; back up again (b) to have them under the new one."
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# vmovekeys moves every file of the key set to another folder (each copied and compared before the old one goes) and saves it
+
+vmovekeys() {
+  local d old list f rel cnt bad=0
+  needcfg || return 1
+  heading "Move the key folder"
+  list="$(keysetfiles)"
+  [ -n "$list" ] || { say fail "No key files named $keyname.* in $keydir."; return 1; }
+  cnt="$(printf '%s\n' "$list" | grep -c .)"
+  hl "Moves your $cnt key file(s), retired copies included, from $keydir to another folder, and uses that folder from now"
+  hl "on. Each file is copied and compared before the old one is removed. Your projects are not affected. Keep the new"
+  hl "folder outside any git repository or synced folder."
+  d="$(askfolder "New key folder" "" 0)" || return 1
+  keydirsafe "$d" || return 1
+  [ "$(cd "$d" && pwd -P)" = "$(cd "$keydir" && pwd -P)" ] && { say fail "That is the folder the keys are in now."; return 1; }
+  while IFS= read -r f; do
+    rel="${f#"$keydir"/}"
+    [ -e "$d/$rel" ] && { say fail "$d already holds $rel. Nothing moved."; return 1; }
+  done <<EOF
+$list
+EOF
+  askyn "  Move $cnt file(s) to $d?" || { say info "Nothing moved."; return 1; }
+  chmod 700 "$d" 2>/dev/null
+  mkwork
+  : > "$work/copied"
+  while IFS= read -r f; do
+    rel="${f#"$keydir"/}"
+    mkdir -p "$(dirname "$d/$rel")" && cp "$f" "$d/$rel" && cmp -s "$f" "$d/$rel" || { bad=1; break; }
+    printf '%s\n' "$d/$rel" >> "$work/copied"
+    case "$f" in *.key) chmod 600 "$d/$rel" 2>/dev/null ;; esac
+  done <<EOF
+$list
+EOF
+  if [ "$bad" -eq 1 ]; then
+    say fail "Copying ${rel} failed. The copies made so far were removed; your keys are still in $keydir."
+    while IFS= read -r f; do rm -f "$f"; done < "$work/copied"
+    return 1
+  fi
+  old="$keydir"; keydir="$d"
+  savecfg
+  if ! grep -qx "keydir=\"$d\"" "$cfgfile" 2>/dev/null; then
+    keydir="$old"
+    say fail "Could not save the new folder in $cfgfile. The copies were removed; your keys are still in $old."
+    while IFS= read -r f; do rm -f "$f"; done < "$work/copied"
+    return 1
+  fi
+  while IFS= read -r f; do rm -f "$f"; done <<EOF
+$list
+EOF
+  rmdir "$old/retired" 2>/dev/null
+  say ok "$cnt file(s) moved to $d. SIGMON uses that folder now."
+  [ -n "$(ls -A "$old" 2>/dev/null)" ] && say info "Other files in $old were left where they are."
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# vdelkey retires or deletes a key no project uses, after a y/n and the key's file name typed back
+
+vdelkey() {
+  local list m i sel b how typed s stamp
+  needcfg || return 1
+  heading "Delete a key"
+  list="$(methodswithkeys)"
+  [ -n "$list" ] || { say fail "You have no key to delete."; return 1; }
+  hl "A key that a project uses, or one in the middle of a key change, can't be deleted."
+  echo ""
+  i=0
+  for m in $list; do
+    i=$((i + 1)); mkeyinfo "$m"; mnames "$m"; keyroles "$m"
+    printf "    ${CGreen}(%d)${CClear} %-22s %s...   %s\n" "$i" "$ms" "$mfps" "${kr:-${CDkGray}no project}${CClear}"
+  done
+  blank
+  printf "  Delete which key (1-%d, Enter=cancel): " "$i"
+  read -r sel || return 1
+  case "$sel" in ''|*[!0-9]*) say info "Nothing deleted."; return 1 ;; esac
+  m="$(echo $list | tr ' ' '\n' | sed -n "${sel}p")"
+  [ -n "$m" ] || { say fail "There is no key number $sel."; return 1; }
+  mkeyinfo "$m"; mnames "$m"; keyroles "$m"
+  [ -n "$kr" ] && { say fail "The $ms key is in use ($kr). Switch those projects to another key first (their step 1)."; return 1; }
+  { [ -f "$mnk" ] || [ -f "$sigmonhome/keychange-$m" ]; } && { say fail "A change of the $ms key is under way. Finish or cancel it first (c)."; return 1; }
+  b="${mk##*/}"; b="${b%.key}"
+  echo ""
+  hl "The $ms key: $b.key (private) and $b.pub (public), fingerprint $mfp."
+  hl "No project uses it. Once deleted, nothing can be signed with it again."
+  askyn "  Delete the $ms key?" || { say info "Nothing deleted."; return 1; }
+  echo ""
+  printf "    ${CGreen}(1)${CClear} Retire it: move both files to %s/retired, where you can get them back by hand\n" "$keydir"
+  printf "    ${CGreen}(2)${CClear} Delete both files for good: no copy is kept, so back them up first (b) if you might need them\n"
+  blank
+  printf "  Choose (1-2, Enter=cancel): "
+  read -r how || return 1
+  case "$how" in 1|2) ;; *) say info "Nothing deleted."; return 1 ;; esac
+  blank
+  printf "  To confirm, type the key's file name (%s): " "$b"
+  read -r typed || return 1
+  [ "$typed" = "$b" ] || { say fail "That isn't $b. Nothing deleted."; return 1; }
+  if [ "$how" = "1" ]; then
+    msuffixv "$m"; s="$msx"; stamp="$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$keydir/retired" || { say fail "Can't create $keydir/retired."; return 1; }
+    mv "$mk" "$keydir/retired/$keyname$s-deleted-$stamp.key" && mv "$mp" "$keydir/retired/$keyname$s-deleted-$stamp.pub" ||
+      { say fail "Could not move the files to $keydir/retired."; return 1; }
+    say ok "The $ms key was retired: its files are in $keydir/retired."
+  else
+    rm -f "$mk" "$mp"
+    { [ -f "$mk" ] || [ -f "$mp" ]; } && { say fail "Could not delete the files."; return 1; }
+    say ok "The $ms key was deleted for good."
+  fi
+  keycachereset
+  return 0
+}
+
+# ===== Help and the practice project =====
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# vhelp explains the release steps, the code SIGMON adds to a script and how a script uses it, and offers the practice project
+
+vhelp() {
+  local sel
+  while true; do
+    cls
+    heading "Help: signing a project, and the code SIGMON adds to your script"
+    echo ""
+    printf "  ${CWhite}%s${CClear}\n" "What signing does"
+    hl "SIGMON adds a signature to the end of each file you publish: your .sh script, and its web page if it has one. Your"
+    hl "public key sits inside the script. A copy of your script on a router can then check an update before installing it,"
+    hl "and refuse one that was changed or signed by someone else. Your private key never leaves this PC."
+    echo ""
+    printf "  ${CWhite}%s${CClear}\n" "The steps (open a project from the main menu, or n for a new one)"
+    hl "  1 Signing key     the method, and its key, made here if you have none (one key per type serves every project)"
+    hl "  2 Project         a name, and the folder holding your working copies"
+    hl "  3 Files           the .sh script and its .asp/.htm/.html page, and an optional check command run before signing"
+    hl "  4 Release folder  where the signed copies go; your working copies are never changed"
+    hl "  5 Key block       SIGMON adds releasepubkeys() to the script, holding your public key, and keeps it current"
+    hl "  6 Update check    SIGMON adds releasesigverify() and its two helpers, which check a signed file on the router"
+    hl "  7 Sign            checks, your passphrase, signs, checks each signed copy the way users' copies will, writes it"
+    hl "Each later release only needs step 7: open the project and press Enter. SIGMON shows every step's state on one screen."
+    echo ""
+    printf "  ${CWhite}%s${CClear}\n" "The code SIGMON adds (steps 5 and 6), above your script's first function"
+    hl "  releasepubkeys()      prints your public key(s). Any check needs it; never edit the key lines by hand"
+    hl "  relsigopensslpaths    where to look for openssl on the router (/usr/sbin, /usr/bin, /opt/bin)"
+    hl "  relsigopenssl()       prints the first openssl found there"
+    hl "  releasesigverify()    releasesigverify <file> sh|asp [key file] checks a file's signature and returns"
+    hl "                        0 genuine, 1 altered or signed by another key, 2 can't check here (no openssl, or a"
+    hl "                        post-quantum signature without OpenSSL 3.5), 3 unsigned, 4 no key. It sets \$relsigerr"
+    hl "                        (why, for anything but 0), \$relsigfp (the key's fingerprint) and \$relsigsigned (the Signed line)"
+    echo ""
+    printf "  ${CWhite}%s${CClear}\n" "Using it in your script"
+    hl "Check a downloaded update before installing it (the check that protects your users):"
+    printf "      %s\n" 'releasesigverify "$newcopy" sh'
+    printf "      %-62s ${CDkGray}# %s${CClear}\n" 'case $? in' ""
+    printf "        %-60s ${CDkGray}# %s${CClear}\n" '0) mv -f "$newcopy" "$script" ;;' "genuine: install it"
+    printf "        %-60s ${CDkGray}# %s${CClear}\n" '1) rm -f "$newcopy"; echo "Update refused: $relsigerr" ;;' "altered: don't install it"
+    printf "        %-60s ${CDkGray}# %s${CClear}\n" '*) echo "Update not checked: $relsigerr" ;;' "unsigned, or no openssl: your choice"
+    printf "      %s\n" 'esac'
+    hl "Check the script itself, for example at startup or from a menu item (the practice script's selfcheck does this):"
+    printf "      %s\n" 'releasesigverify "$0" sh'
+    printf "      %-62s ${CDkGray}# %s${CClear}\n" 'case $? in' ""
+    printf "        %-60s ${CDkGray}# %s${CClear}\n" '0) echo "Genuine, signed $relsigsigned" ;;' "key fingerprint in \$relsigfp"
+    printf "        %-60s ${CDkGray}# %s${CClear}\n" '1) echo "WARNING: changed after signing: $relsigerr" ;;' "damaged, edited or not yours"
+    printf "        %-60s ${CDkGray}# %s${CClear}\n" '*) echo "Not checked: $relsigerr" ;;' ""
+    printf "      %s\n" 'esac'
+    hl "For the web page use asp: releasesigverify /path/to/page.asp asp. A working copy reads unsigned (3) until you sign"
+    hl "it; check the signed copy in the release folder. A copy checking itself catches damage and edits, but someone who"
+    hl "changes the script on purpose can take the check out too, so checking updates before installing them matters most."
+    echo ""
+    printf "  ${CGreen}(p)${CClear} Make a practice project: a small .sh script and page to try every step on   ${CGreen}(e)${CClear} Back\n"
+    blank
+    printf "  Select: "
+    read -r sel || return 0
+    case "$sel" in
+      [Pp]) cls; vpractice || pausekey ;;
+      [Ee]) return 0 ;;
+      *) say fail "Choose p, or e to go back." ;;
+    esac
+  done
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# practicefiles $1=folder writes the practice script hello.sh and its page hello.asp there
+
+practicefiles() {
+  cat > "$1/hello.sh" <<'SIGMONPRACTICE'
+#!/bin/sh
+# HELLO - a practice script made by SIGMON, to try the release steps on (run: sh hello.sh, or sh hello.sh selfcheck)
+version="1.0"
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# greet prints a greeting
+
+greet()
+{
+  echo "Hello from HELLO v$version"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# selfcheck checks this script's own signature, once SIGMON has added its code (steps 5 and 6) and signed it (step 7)
+
+selfcheck()
+{
+  if ! type releasesigverify >/dev/null 2>&1; then
+    echo "This copy has no signature check yet: SIGMON adds it in steps 5 and 6."
+    return 2
+  fi
+  releasesigverify "$0" sh
+  case $? in
+    0) echo "Genuine: signed $relsigsigned, key $relsigfp" ;;
+    1) echo "WARNING: this copy was changed after signing: $relsigerr" ;;
+    *) echo "Not checked: $relsigerr" ;;
+  esac
+}
+
+case "$1" in
+  selfcheck) selfcheck ;;
+  *) greet ;;
+esac
+SIGMONPRACTICE
+  cat > "$1/hello.asp" <<'SIGMONPRACTICE'
+<!-- HELLO web page v1.0 (a practice page made by SIGMON) -->
+<html>
+<head><title>HELLO</title></head>
+<body><p>Hello from the HELLO practice page.</p></body>
+</html>
+SIGMONPRACTICE
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# vpractice writes the practice files into a folder you pick, adds them as a project, and offers to walk through its steps
+
+vpractice() {
+  local d n i=1 m
+  needcfg || return 1
+  heading "Make a practice project"
+  hl "SIGMON writes hello.sh (a small script with a selfcheck) and hello.asp (its page) into a folder you pick, and adds"
+  hl "them as a project. Its steps add the key block and the update check to hello.sh and sign both files with your key,"
+  hl "into the folder's release subfolder. Afterwards, sh release/hello.sh selfcheck shows the script checking itself."
+  hl "Nothing else is touched; delete the folder and the project (Tools) when you're done."
+  d="$(askfolder "Folder for the practice files (new or empty)" "" 0)" || return 1
+  { [ -e "$d/hello.sh" ] || [ -e "$d/hello.asp" ]; } && { say fail "$d already holds hello.sh or hello.asp. Pick another folder."; return 1; }
+  n="PRACTICE"
+  while findproject "$n" >/dev/null 2>&1; do i=$((i + 1)); n="PRACTICE$i"; done
+  practicefiles "$d" || { say fail "Could not write the practice files to $d."; return 1; }
+  m="$(schemeswithkeys | cut -d' ' -f1)"
+  newproject
+  p_name="$n"; p_sourcedir="$d"; p_files="hello.sh hello.asp"; p_releasedir="$d/release"; p_method="${m:-ecdsa}"
+  saveproject || { say fail "Could not save the project."; return 1; }
+  say ok "Wrote $d/hello.sh and $d/hello.asp, and added the project $n, signing with $(mshort "$p_method")."
+  echo ""
+  askyn "  Open $n now and go through its steps?" && { loadproject "$n" && vflow; }
   return 0
 }
 
@@ -3128,7 +3977,7 @@ vkeychange() {
           printf 'switched|%s|%s\n' "$(date +'%Y-%m-%d %H:%M')" "$old" > "$mark"
           mkeyinfo "$m"
           say ok "Switched. Your $ms signing key's fingerprint is now $mfp"
-          say info "The old key is in $keydir/retired. Back up the new key (Tools, Back up keys)."
+          say info "The old key is in $keydir/retired. Back up the new key (Keys, Back up keys)."
           putkeysall "$m"
         else
           say fail "The switch failed partway; check $keydir by hand."
@@ -3162,21 +4011,21 @@ vsettings() {
     hl "Stored in $cfgfile."
     echo ""
     printf "    ${CGreen}(1)${CClear} Key folder      : %s\n" "${keydir:-not set}"
-    printf "    ${CGreen}(2)${CClear} Key name        : %s (%s)\n" "$keyname" "${have:-no keys yet}"
+    printf "    ${CGreen}(2)${CClear} Key set in use  : %s (%s)\n" "$keyname" "${have:-no keys yet}"
     printf "    ${CGreen}(3)${CClear} openssl command : %s (%s)\n" "$opensslbin" "$("$opensslbin" version 2>/dev/null | tr -d '\r' | cut -d' ' -f1-2)"
     echo ""
     printf "  Select (1-3, e=Back): "
     read -r sel || return 0
     case "$sel" in [Ee]) ;; *) echo "" ;; esac
     case "$sel" in
-      1) hl "The folder holding your key files. Moving it here doesn't move the files; copy them yourself first."
+      1) hl "The folder holding your key files. This only points SIGMON at another folder; to move your files, use Keys (k), Move."
          choosekeydir
          pausekey ;;
-      2) hl "The start of your key files' names: <name>.key for ECDSA P-256, <name>-p384.key, <name>-rsa.key, <name>-mldsa87.key."
-         blank
-         printf "  Key name: "; read -r v
-         if checkname "$v"; then keyname="$v"; savecfg; else say fail "Use letters, digits, dot, dash and underscore only."; fi ;;
-      3) hl "The openssl program SIGMON runs. Signing ECDSA needs OpenSSL 3.2 or later, ML-DSA-87 needs 3.5 or later."
+      2) hl "Which key files SIGMON uses when the key folder holds more than one set (<name>.key, <name>-p384.key, ...)."
+         hl "This picks among the sets already there. To rename your key files, use Keys (k), Rename: it renames the files too."
+         echo ""
+         setkeyset ;;
+      3) hl "The openssl program SIGMON runs. Signing ECDSA needs OpenSSL 3.2 or later, ML-DSA and SLH-DSA need 3.5 or later."
          blank
          printf "  openssl command: "; read -r v
          if [ -n "$v" ] && safetext "$v" && "$v" version >/dev/null 2>&1; then opensslbin="$v"; savecfg; else say fail "That command doesn't run openssl."; fi ;;
@@ -3184,6 +4033,29 @@ vsettings() {
       *) say fail "Choose 1, 2 or 3, or e to go back." ;;
     esac
   done
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# setkeyset picks the key set SIGMON uses among those in the key folder; a name with no files there is never saved
+
+setkeyset() {
+  local names i n sel
+  names="$(keypairsin "$keydir")"
+  [ -n "$names" ] || { say fail "No key files in $keydir yet."; return 1; }
+  i=0
+  for n in $names; do
+    i=$((i + 1))
+    if [ "$n" = "$keyname" ]; then printf "    ${CGreen}(%d)${CClear} %s   (in use)\n" "$i" "$n"; else printf "    ${CGreen}(%d)${CClear} %s\n" "$i" "$n"; fi
+  done
+  blank
+  printf "  Key set (1-%d, Enter=keep %s): " "$i" "$keyname"
+  read -r sel || return 1
+  [ -n "$sel" ] || return 0
+  case "$sel" in *[!0-9]*) say fail "Pick a key set by its number; there is no key set $sel."; return 1 ;; esac
+  n="$(printf '%s\n' $names | sed -n "${sel}p")"
+  [ -n "$n" ] || { say fail "There is no key set number $sel."; return 1; }
+  keyname="$n"; savecfg
+  say ok "SIGMON now uses the keys named $n."
 }
 
 # ===== Menus =====
@@ -3200,7 +4072,7 @@ vdelproject() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# vtools is the second menu: verifying, single files, keys, settings, deleting a project
+# vtools is the second menu: verifying, single files, deleting a project, settings
 
 vtools() {
   local sel
@@ -3210,24 +4082,19 @@ vtools() {
     echo ""
     printf "    ${CGreen}(1)${CClear} Verify signed files            check signed copies the way your users' copies will\n"
     printf "    ${CGreen}(2)${CClear} Sign a single file             for a file that isn't part of a project\n"
-    printf "    ${CGreen}(3)${CClear} Public keys and fingerprints   to publish, so users can check your signatures\n"
-    printf "    ${CGreen}(4)${CClear} Back up keys                   copy your key files to a USB stick or another folder\n"
-    printf "    ${CGreen}(5)${CClear} Make a key                     for a signing method you have no key for yet\n"
-    printf "    ${CGreen}(6)${CClear} Delete a project               SIGMON's settings for it only; its files are kept\n"
-    printf "    ${CGreen}(s)${CClear} Settings                       key folder, key name, openssl\n"
+    printf "    ${CGreen}(3)${CClear} Delete a project               SIGMON's settings for it only; its files are kept\n"
+    printf "    ${CGreen}(s)${CClear} Settings                       key folder, key set in use, openssl\n"
+    hl "Keys (fingerprints, back up, add, rename, move, delete, change) are under Keys (k) on the main menu."
     blank
-    printf "  Select (1-6, s=Settings, e=Back): "
+    printf "  Select (1-3, s=Settings, e=Back): "
     read -r sel || return 0
     case "$sel" in
       1) cls; vverify; pausekey ;;
       2) cls; vsignfile; pausekey ;;
-      3) cls; vfingerprint; pausekey ;;
-      4) cls; vbackup; pausekey ;;
-      5) cls; vgenerate; pausekey ;;
-      6) cls; vdelproject; pausekey ;;
+      3) cls; vdelproject; pausekey ;;
       [Ss]) vsettings ;;
       [Ee]) return 0 ;;
-      *) say fail "Choose 1-6, s for Settings, or e to go back." ;;
+      *) say fail "Choose 1-3, s for Settings, or e to go back." ;;
     esac
   done
 }
@@ -3241,7 +4108,7 @@ nextstep() {
     mkeypaths "$m"
     { [ -f "$mnk" ] || [ -f "$sigmonhome/keychange-$m" ]; } && kc="$kc, $(mshort "$m")"
   done
-  [ -n "$kc" ] && printf "  ${CYellow}Key change under way (%s):${CClear} (k) shows where it is and what comes next.\n" "${kc#, }"
+  [ -n "$kc" ] && printf "  ${CYellow}Key change under way (%s):${CClear} Keys (k), then Change a key (c), shows where it is and what comes next.\n" "${kc#, }"
   if [ -z "$(projectnames)" ]; then
     printf "  ${CYellow}Next:${CClear} start your first project with (n). It walks you through the key, the files and the code, then signs.\n"
     return 0
@@ -3272,18 +4139,20 @@ newproject() {
 # vmenu is the main menu: the projects, what to do next, and the way into each project's release flow
 
 vmenu() {
-  local sel keystate m names cnt n
+  local sel keystate m names cnt n kn
   while true; do
-    keystate=""
+    keystate=""; kn=0
     stcreset
     for m in $methodlist; do
       mkeyinfo "$m"
       mhaskey "$m" || continue
-      keystate="$keystate$(mshort "$m") ${CGreen}$(printf '%.16s' "$mfp")...${CClear}"
+      kn=$((kn + 1)); mnames "$m"; keyroles "$m"
+      [ "${#kr}" -gt 84 ] && kr="$(printf '%.81s' "$kr")..."
+      [ "$kn" -gt 1 ] && keystate="$keystate\n${InvGreen} ${CClear}       "
+      keystate="$keystate$(printf '%-17s' "$ms") ${CGreen}$mfps...${CClear}  ${kr:-${CDkGray}spare: no project uses it${CClear}}"
       [ -f "$mnk" ] && keystate="$keystate ${CYellow}(new key waiting)${CClear}"
-      keystate="$keystate   "
     done
-    [ -n "$keystate" ] || keystate="${CDkGray}none yet${CClear}"
+    [ -n "$keystate" ] || keystate="${CDkGray}none yet: a project's step 1 makes the key it needs${CClear}"
     names="$(projectnames)"
     cnt=0; [ -n "$names" ] && cnt="$(printf '%s\n' "$names" | grep -c .)"
     cls
@@ -3299,18 +4168,20 @@ vmenu() {
     if [ "$cnt" -eq 1 ]; then printf "  ${CGreen}%-7s${CClear} Release %s: check each step, then sign\n" "(1)" "$names"
     elif [ "$cnt" -gt 1 ]; then printf "  ${CGreen}%-7s${CClear} Release a project: check each step, then sign\n" "(1-$cnt)"; fi
     printf "  ${CGreen}%-7s${CClear} New project: set it up step by step, then sign it\n" "(n)"
-    printf "  ${CGreen}%-7s${CClear} Change a key, step by step\n" "(k)"
-    printf "  ${CGreen}%-7s${CClear} Tools: verify, sign a single file, keys, settings, delete a project\n" "(t)"
+    printf "  ${CGreen}%-7s${CClear} Keys: which project uses each key, their details; add, rename, move, back up, delete or change a key\n" "(k)"
+    printf "  ${CGreen}%-7s${CClear} Tools: verify, sign a single file, delete a project, settings\n" "(t)"
+    printf "  ${CGreen}%-7s${CClear} Help: the steps, the code SIGMON adds and how your script uses it, and a practice project\n" "(h)"
     printf "  ${CGreen}%-7s${CClear} Exit\n" "(e)"
     blank
     printf "  Select: "
     read -r sel || exit 0
     case "$sel" in
       [Nn]) newproject; vflow ;;
-      [Kk]) cls; vkeychange || pausekey ;;
+      [Kk]) vkeys ;;
       [Tt]) vtools ;;
+      [Hh]) vhelp ;;
       [Ee]) exit 0 ;;
-      ''|*[!0-9]*) say fail "Choose a project's number, or n, k, t or e." ;;
+      ''|*[!0-9]*) say fail "Choose a project's number, or n, k, t, h or e." ;;
       *) n="$(printf '%s\n' "$names" | sed -n "${sel}p")"
          if [ -n "$n" ]; then loadproject "$n" && vflow; else say fail "There is no project number $sel."; fi ;;
     esac
