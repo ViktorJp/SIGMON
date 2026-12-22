@@ -1,4 +1,4 @@
-# SIGMON v1.3.1
+# SIGMON v1.4.0
 Secure Script Signature and Authentication Tool
 
 <img width="959" height="308" alt="image" src="https://github.com/user-attachments/assets/dbf3d27d-03c8-405b-9788-ec09f0a12433" />
