@@ -1,0 +1,16 @@
+v2.4.1      - PATCH: Signature line in every signed file. Each file now carries a #Signature: line with the project,
+              file name, version, signing algorithms and key fingerprints. Both signatures cover it, so it can't be
+              changed afterwards. -verify shows it.
+            - PATCH: The update check can require the right file. The check code SIGMON adds to a script takes an
+              optional file name, and refuses a release that was signed for a different file. Help now explains how
+              to refuse an older release, so nobody can push users back to an old version.
+            - PATCH: No more silent truncation. If a file contains a signature marker line that isn't part of a
+              complete signature block at the end, SIGMON refuses to sign it and names the line. Before, it cut the
+              file at that line. After signing, SIGMON also confirms that nothing was dropped.
+            - PATCH: Stronger private key protection. New keys are protected with 600,000 PBKDF2 iterations, instead
+              of openssl's default of 2,048. After a signing, SIGMON offers to re-protect older keys; the key and
+              passphrase stay the same. The Keys screen shows each key's protection.
+            - PATCH: Clearer release flow. Step 1 lists the method, each key and any old key kept during a switch on
+              lines of their own, so the line no longer wraps.
+
+v2.4.0      - Initial Release
