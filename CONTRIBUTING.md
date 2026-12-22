@@ -1,4 +1,4 @@
-# Contributing to IOCMON
+# Contributing to SIGMON
 
 We're thrilled that you're interested in contributing to SIGMON! This document provides a set of guidelines for contributing to SIGMON. These are mostly guidelines, not rules. Use your best judgment, and feel free to propose changes to this document in a pull request.
 
