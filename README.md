@@ -1,12 +1,17 @@
 # SIGMON v1.4.0
 Secure Script Signature and Authentication Tool
 
-<img width="959" height="308" alt="image" src="https://github.com/user-attachments/assets/dbf3d27d-03c8-405b-9788-ec09f0a12433" />
+<img width="2116" height="1558" alt="sigmon-main-menu" src="https://github.com/user-attachments/assets/3f568735-2a46-4a0f-8b7f-81e923185bbe" />
+
+# SIGMON - release signing for your scripts
 
 SIGMON (`signing/sigmon.sh`) signs shell scripts and web pages so that copies of them, and anyone checking them, can confirm
-a file really came from you and wasn't changed on the way. It runs in Git Bash on this PC. Signing ECDSA needs OpenSSL 3.2 or
-later (for deterministic signatures), and ML-DSA-87 needs 3.5 or later. The machines that only check signatures can use any
-OpenSSL version for ECDSA and RSA-PSS; checking ML-DSA-87 needs 3.5 or later there too.
+a file really came from you and wasn't changed on the way. This guide describes SIGMON v1.4.0; its screenshots show made-up
+keys, projects and paths.
+
+SIGMON runs on your PC in Git Bash, or any POSIX shell with openssl. Signing ECDSA needs OpenSSL 3.2 or later (for
+deterministic signatures), and ML-DSA and SLH-DSA need 3.5 or later. The machines that only check signatures can use any
+OpenSSL version for ECDSA and RSA-PSS; checking ML-DSA or SLH-DSA needs 3.5 or later there too.
 
 ## How signing works, in short
 
@@ -22,43 +27,70 @@ OpenSSL version for ECDSA and RSA-PSS; checking ML-DSA-87 needs 3.5 or later the
 ## Good practice
 
 - Keep the key folder **outside** any git repository or synced folder (SIGMON refuses a folder inside a git work tree).
-- **Back up** the key folder to somewhere offline, such as a USB stick (Tools, Back up keys). The private keys stay
+- **Back up** the key folder to somewhere offline, such as a USB stick (Keys, Back up keys). The private keys stay
   encrypted with your passphrase in the backup.
 - Use a long passphrase (12 characters or more) and don't store it next to the key.
-- **Publish your key's fingerprint** (Tools, Public keys and fingerprints), for example in your README, so users can confirm
+- **Publish your key's fingerprint** (Keys, Full public keys), for example in your README, so users can confirm
   a signature came from your key.
 - Use **one key per type for all of your scripts**: one key of each type to protect, back up and publish.
 - Never edit a key block by hand: SIGMON keeps it current, and a wrong key there makes every update fail its check.
 
-## Signing methods
+## Key types and signing methods
 
-Each project picks one method. You can have a key pair of each type; one pair per type signs all of your scripts.
+You can have a key pair of each type; one pair per type signs all of your scripts. **Add a key** (Keys) asks for the
+family, then the level, with the sizes shown; SLH-DSA also asks for the hash (SHA2 or SHAKE).
 
-| Method | Signature size | Notes |
-|---|---|---|
-| **ECDSA P-256 + SHA-256** | 2 lines | Small and quick to check, by any openssl. Signatures are deterministic (RFC 6979): signing the same file twice gives the same bytes. |
-| **RSA-PSS 4096 + SHA-256** | 11 lines | The older, widely supported method. Salt length 32; a check must verify with `-sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:32`. |
-| **ECDSA P-384 + SHA-384** | 2 lines | Stronger ECDSA, deterministic too; any openssl checks it with `dgst -sha384`. |
-| **P-384 + ML-DSA-87** | 2 + 97 lines | Post-quantum: two signatures, ML-DSA-87 (FIPS 204, deterministic) and ECDSA P-384. A copy whose openssl is 3.5 or later requires **both**; an older one checks P-384. |
+![Add a key: the four key families, then the SLH-DSA levels and the hash](screenshots/sigmon-add-key-slhdsa.png)
 
-All are secure today; only the last holds up against a future quantum computer. Pick the one your users' copies, and their
-update check, expect. A project can switch later through a bridge release (see Switching a project's method). The method
-code is kept in one place in `sigmon.sh` (the `m*` functions, `methodlist` for key types and `schemelist` for methods).
+The level tables for ECDSA and ML-DSA: [ECDSA](screenshots/sigmon-add-key-ecdsa.png),
+[ML-DSA](screenshots/sigmon-add-key-mldsa.png). A level marked "(you have this key)" is one you already hold.
 
-**Why both signatures, and why the check requires both:** an older openssl can't read ML-DSA-87, so P-384 keeps those copies
-checking. Where openssl can read it, the check refuses a copy whose ML-DSA-87 signature is missing or wrong, even if P-384
-matches; otherwise someone able to forge P-384 could just cut the ML-DSA-87 part out.
+| Type | Security | Signature | Lines added | Checked by |
+|---|---|---|---|---|
+| ECDSA P-256 + SHA-256 | 128 bits | 72 B | 4 | any openssl |
+| ECDSA P-384 + SHA-384 | 192 bits | 104 B | 5 | any openssl |
+| ECDSA P-521 + SHA-512 | 256 bits | 139 B | 5 | any openssl |
+| RSA-PSS 4096 + SHA-256 (salt 32) | about 140 bits | 512 B | 13 | any openssl |
+| ML-DSA-44 / 65 / 87 (FIPS 204) | 128 / 192 / 256 bits (Cat 2 / 3 / 5) | 2,420 / 3,309 / 4,627 B | 53 / 71 / 99 | OpenSSL 3.5+ |
+| SLH-DSA-128s / 128f (FIPS 205) | 128 bits (Cat 1) | 7,856 / 17,088 B | 166 / 358 | OpenSSL 3.5+ |
+| SLH-DSA-192s / 192f | 192 bits (Cat 3) | 16,224 / 35,664 B | 340 / 745 | OpenSSL 3.5+ |
+| SLH-DSA-256s / 256f | 256 bits (Cat 5) | 29,792 / 49,856 B | 623 / 1,041 | OpenSSL 3.5+ |
+
+Each SLH-DSA level comes in SHA2 and SHAKE flavours with the same sizes (12 sets: `slhsha2128s` ... `slhshake256f`). `s` has
+the small signature and signs more slowly; `f` signs fast with a signature about twice the size. All signing is
+deterministic: signing the same file twice gives the same bytes (RFC 6979 for ECDSA).
+
+Each project picks one **signing method**, made of these keys:
+
+- **An ECDSA/RSA key alone** (`ecdsa384`): every openssl checks it.
+- **An ECDSA/RSA key plus a post-quantum key** (`ecdsa384+mldsa87`, `ecdsa521+slhsha2128s`): two signatures. A copy whose
+  openssl is 3.5 or later requires **both**; an older one checks the ECDSA/RSA one.
+- **A post-quantum key alone** (`mldsa65`): only copies with OpenSSL 3.5 or later can check it. An older one can't check the
+  release at all: SIGMON's check returns 2 (can't check here), and older checks read it as unsigned.
+
+Step 1 lists the common methods first; **Other (o)** asks for the ECDSA/RSA key (or None) and then the post-quantum key (or
+None). Pick what your users' copies, and their update check, expect. A project can switch later through a bridge release
+(see Switching a project's method). The method code is kept in one place in `sigmon.sh` (the `m*` functions; `classiclist`
+and `pqlist` for key types, `schemelist` for the methods offered first).
+
+**Why both signatures, and why the check requires both:** an older openssl can't read a post-quantum key, so the ECDSA/RSA
+signature keeps those copies checking. Where openssl can read a trusted post-quantum key, the check refuses a copy whose
+post-quantum signature is missing or wrong, even if the ECDSA/RSA one matches; otherwise someone able to forge ECDSA could
+just cut the post-quantum part out.
 
 ## What it signs
 
-- **Shell-style files** (`.sh`, any file starting with `#!`, and other files where `#` starts a comment): the signature
-  is a `#` comment block at the very end, after a `#Signed: <UTC date> (v<version>)` line.
-- **Web pages** (`.asp`, `.htm`, `.html`): the same block wrapped in `<!-- -->`, after `<!-- Signed: ... -->`.
-- **P-384 + ML-DSA-87:** the ML-DSA-87 signature comes first, in its own section (`#-----BEGIN ML-DSA-87 SIGNATURE-----` to
-  `#-----END ML-DSA-87 SIGNATURE-----`, inside its own `<!-- -->` on a page), signing everything above it. The usual block
-  follows, with the P-384 signature over everything above it, the ML-DSA-87 section included. Checks that know only the usual
-  block (older copies of your script, other tools that check scripts) read the section as comments and keep working.
-- JavaScript, CSS, JSON, images, archives and any file holding binary data are refused.
+- **Shell scripts** (`.sh`, for Asuswrt-Merlin routers): the signature is a `#` comment block at the very end, after a
+  `#Signed: <UTC date> (v<version>)` line. Each is checked with `bash -n` (a bash shebang), else `dash -n` or `sh -n`.
+- **Web pages** that go with a script (`.asp`, `.htm`, `.html`): the same block wrapped in `<!-- -->`, after `<!-- Signed: ... -->`.
+- **With a post-quantum key:** its signature comes first, in its own section (`#-----BEGIN ML-DSA-87 SIGNATURE-----` to
+  `#-----END ML-DSA-87 SIGNATURE-----`, named after the type, such as `SLH-DSA-SHA2-128s`, inside its own `<!-- -->` on a
+  page), signing everything above it. The usual block follows, with the ECDSA/RSA signature over everything above it, the
+  section included. Checks that know only the usual block (older copies of your script, other tools that check scripts) read
+  the section as comments and keep working.
+- **A post-quantum key alone:** the section is the last thing in the file, and there is no usual block.
+- Every other file is refused, including scripts without the `.sh` extension. Rename one to `.sh` in the source folder to
+  sign it. A `.sh` or page file holding binary data is refused too.
 - Files signed before are fine: SIGMON replaces the old signature when it signs again.
 
 The version on the Signed line comes from a `version=` or `Version=` line (quoted or not) in a script, or from a `vN.N` in
@@ -77,22 +109,69 @@ SIGMON explains the key pair, then asks where your keys live. Type a full path (
 - **To keep a key you already have:** enter its folder. SIGMON finds the key pair there (`<name>.key` with `<name>.pub`)
   and asks to use it.
 - **To start fresh:** enter an empty folder. Your first project makes the key, named `sigmon-release`
-  (`sigmon-release-rsa` for RSA-PSS, `-p384` for P-384, `-mldsa87` for ML-DSA-87).
+  (`sigmon-release-rsa` for RSA-PSS, `-p384` and `-p521` for P-384 and P-521, `-mldsa87` for ML-DSA-87,
+  `-slhdsa-sha2-128s` for SLH-DSA-SHA2-128s, and so on).
 
 SIGMON's own settings and project list are in `~/.sigmon/` (`SIGMON_HOME` moves them).
 
 ## The main menu
 
-The main menu lists your projects, each with its method, folders, files and state (**ready**, **step N to do** or
-**ready, N warning(s)**), and a **Next:** line saying what to do. Its items:
+![The main menu, with three example projects: one switching keys through a bridge release, one with a step to do, one ready](screenshots/sigmon-main-menu.png)
+
+The top line shows the key folder. Below it come your keys, one per line: the type, the start of its fingerprint, and what
+each project uses it for (`MYSCRIPT: signs now`, `switch target`, `signs the bridge releases`, `old key kept in the key
+block`, or `spare: no project uses it`). Then it lists your projects. Each entry shows its state (**ready**, **step N to
+do**, **step N to do before signing** or **ready, N warning(s)**), the keys it signs with and their fingerprints, its
+folders and files, and the last signed date. A project in the middle of a method switch reads **BRIDGE: switching A ->
+B**, with the keys that sign its bridge releases now, the keys it switches to, and whether a bridge release is out yet. A
+**Next:** line says what to do. Its items:
 
 | Key | Item |
 |---|---|
 | a number | **Release that project**: its seven steps, then signing |
 | `n` | **New project**: the same seven steps, from the start |
-| `k` | **Change a key**, step by step |
-| `t` | **Tools**: verify signed files, sign a single file, public keys and fingerprints, back up keys, make a key, delete a project, settings |
+| `k` | **Keys**: every key with its details and use, and their upkeep (below) |
+| `t` | **Tools**: verify signed files, sign a single file, delete a project, settings (key folder, key set in use, openssl) |
+| `h` | **Help**: the steps, the code SIGMON adds and how your script uses it, and a practice project |
 | `e` | Exit |
+
+## Keys (k)
+
+The Keys screen shows each key you hold:
+
+- its **type and strength** (security in bits; NIST category for post-quantum types) and the **date** its file was made;
+- its full **fingerprint**;
+- its **files**, and whether the private key is encrypted;
+- its **last signing**: the date (UTC), project, file and version of the newest file it signed. SIGMON records every file it
+  signs in `~/.sigmon/history.log`, and also checks each project's release copies with every key, so releases signed before
+  the history existed count too;
+- what each project **uses it for** (a key no project uses reads "spare: it can be deleted"), and a new key waiting during
+  a key change.
+
+![The Keys screen, with four example keys](screenshots/sigmon-keys.png)
+
+Its items:
+
+| Key | Item |
+|---|---|
+| `a` | **Add a key**: the family, then the level (SLH-DSA also asks for the hash) |
+| `r` | **Rename the key files**: every file of the set (pairs, a waiting pair, retired copies) is renamed, for example `my-release.*` to `vkjaep.*`, and the new name saved. Only the names change: the keys, passphrases and fingerprints stay the same, so projects, key blocks and users' copies are not affected (projects record the key type, never a file name). It lists the files and asks first; a name already used by another key set, or a file in the way, stops it before anything is renamed, and a failure puts back the files already renamed |
+| `m` | **Move the key folder**: every file of the set is copied to the new folder and compared, the folder is saved, and only then are the old files removed. A folder inside a git repository, the same folder, or one already holding one of the files is refused |
+| `b` | **Back up keys**: everything (private and public keys, and a waiting pair), or public keys only |
+| `d` | **Delete a key**: refused while a project uses it or a change of it is under way. Otherwise it asks y/n, then whether to retire it (moved to `retired/` as `<name>-deleted-<date>`) or delete it for good, then for the key's file name typed exactly |
+| `f` | **Full public keys** and their fingerprints, to publish |
+| `c` | **Change a key**, step by step (see below) |
+
+**Tools, Settings, Key set in use** picks among the key sets already in the key folder; it never saves a name with no files.
+To rename your key files, use Rename here.
+
+## Help and the practice project (h)
+
+Help explains the seven steps, the code SIGMON adds to your script and how to use it: checking a downloaded update before
+installing it, and a script checking itself (`releasesigverify "$0" sh`). **Make a practice project** writes `hello.sh` (a
+small script with a `selfcheck`) and `hello.asp` into a folder you pick and adds them as a project. Its steps add the key
+block and the update check to `hello.sh` and sign both files into the folder's `release` subfolder; then
+`sh release/hello.sh selfcheck` shows the script checking its own signature.
 
 ## A release, step by step
 
@@ -123,8 +202,9 @@ line endings, a key block that no longer holds your key) stops the flow at that 
 | 6 Update check | Optional: adds the function your script calls to check a downloaded update. See The update check. |
 | 7 Sign | Checks, asks for your passphrase, signs, checks each signed copy the way users' copies will, and writes the release folder. |
 
-Marks: **done**; **to do** (the flow stops there; for steps 1-5 signing waits until it's done); **warning** (signing is
-allowed, but read it first); **skipped** (an optional step you said no to); **not used**; **waiting**.
+Marks: **done**; **ready** (step 7, when everything is in place); **to do** (the flow stops there; for steps 1-5 signing
+waits until it's done); **warning** (signing is allowed, but read it first); **skipped** (an optional step you said no to);
+**not used**; **waiting**.
 
 `sh signing/sigmon.sh -status <project>` prints the seven steps, with what to do under any that need it, and exits
 non-zero while signing would be refused.
@@ -185,12 +265,14 @@ case $? in
 esac
 ```
 
-The results are 0 genuine; 1 altered, or signed with another key; 2 no `openssl`; 3 not signed; 4 no key in this copy. The
-reason is in `$relsigerr`; on success `$relsigfp` and `$relsigsigned` hold the key fingerprint and the Signed line, and
-`$relsigpq` is 1 when the ML-DSA-87 signature was checked too (`$relsigpqfp` its key). Use `asp` instead of `sh` for a web
-page. The check reads an RSA key as RSA-PSS (salt length 32), a P-384 key with SHA-384, and any other as ECDSA P-256. It
-prefers an `openssl` that knows ML-DSA-87, and then requires the ML-DSA-87 signature whenever the key block holds an
-ML-DSA-87 key. It was tested under bash, dash and BusyBox ash, with OpenSSL 3.5 and with an openssl that has no ML-DSA.
+The results are 0 genuine; 1 altered, or signed with another key; 2 can't be checked here (no `openssl`, or a post-quantum
+signature alone where openssl is older than 3.5); 3 not signed; 4 no key in this copy. The reason is in `$relsigerr`; on
+success `$relsigfp` and `$relsigsigned` hold the key fingerprint and the Signed line, and `$relsigpq` is 1 when the
+post-quantum signature was checked too (`$relsigpqkind` its type, `$relsigpqfp` its key). Use `asp` instead of `sh` for a
+web page. The check reads an RSA key as RSA-PSS (salt length 32), a P-384 key with SHA-384, a P-521 key with SHA-512, and
+any other ECDSA key as P-256. It prefers an `openssl` that knows the file's post-quantum type, and then requires a matching
+post-quantum signature whenever the key block holds a post-quantum key that openssl can read. It was tested under bash, dash
+and BusyBox ash, with OpenSSL 3.5 and with an openssl that has no ML-DSA or SLH-DSA.
 
 If the script already has a `releasesigverify` that can't check the project's method, step 6 warns, and offers to replace
 that function (the lines it replaces are reported) with SIGMON's version, which is called the same way.
@@ -199,7 +281,7 @@ that function (the lines it replaces are reported) with SIGMON's version, which 
 Every change is checked with the script's syntax checker first (`bash -n`, else `dash -n`), and a script with Windows (CRLF)
 line endings is never edited.
 
-## Changing a key (k)
+## Changing a key (Keys, c)
 
 A user's copy only accepts files signed with a key it already holds. So a new key first travels to your users inside a
 release signed with the current key, and only then takes over. The **Change a key** screen shows the five steps, each
@@ -263,19 +345,22 @@ sh signing/sigmon.sh -fingerprint                         show the public keys a
 `-sign` shows the seven steps first and refuses while one of steps 1-5 is to do. Before asking for the passphrase it checks
 LF line endings, the shell syntax, that the key block holds your current key, and the check command. It warns, and asks
 before going on, when a file's version is older than its last signed copy, when users of the last signed copy don't hold
-the signing key, or when the script's update check can't verify the method. With P-384 + ML-DSA-87 it asks for both
-passphrases, checks each key is in the key block, and the tamper test must read BAD for each signature on its own.
+the signing key, or when the script's update check can't verify the method. With two keys it asks for both passphrases,
+checks each key is in the key block, and the tamper test must read BAD for each signature on its own.
 
 ## Files
 
 | Path | What |
 |---|---|
-| `~/.sigmon/sigmon.cfg` | Key folder, key name, openssl command |
+| `~/.sigmon/sigmon.cfg` | Key folder, key set in use (the key files' name), openssl command |
+| `~/.sigmon/history.log` | Every file SIGMON signed: date, project, file, version, key type and fingerprint |
 | `~/.sigmon/projects/<name>.cfg` | One per project: folders, files, method (and a switch under way, or the old key kept after one and the releases signed since), key block, your choices on steps 5 and 6, check command |
 | `~/.sigmon/backups/<file>.<date>` | A script as it was before SIGMON wrote a key or code into it |
 | `~/.sigmon/keychange-<method>` | A key change between its switch and the last project's release |
 | `<key folder>/<key name>.key`, `.pub` | The ECDSA key pair; the private key is AES-256 encrypted with your passphrase |
 | `<key folder>/<key name>-rsa.key`, `-rsa.pub` | The RSA-PSS key pair |
-| `<key folder>/<key name>-p384.*`, `-mldsa87.*` | The ECDSA P-384 and ML-DSA-87 key pairs |
+| `<key folder>/<key name>-p384.*`, `-p521.*` | The ECDSA P-384 and P-521 key pairs |
+| `<key folder>/<key name>-mldsa44.*` ... `-slhdsa-shake-256f.*` | Post-quantum key pairs, one per type |
 | `<key folder>/<key name>[-<type>]-next.*` | A new key waiting for step 4 of a key change |
-| `<key folder>/retired/` | Replaced, lost or cancelled keys |
+| `<key folder>/retired/` | Replaced, lost, cancelled or deleted (retired) keys |
+
