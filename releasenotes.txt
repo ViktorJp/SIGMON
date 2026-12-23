@@ -1,4 +1,4 @@
-v1.4.6      - PATCH: New main menu item (u) checks GitHub for a newer version, shows its release notes, and 
+v1.4.7      - PATCH: New main menu item (u) checks GitHub for a newer version, shows its release notes, and 
               installs it. It installs only a release signed with the key in SIGMON's own key block. It keeps the
               old copy as a backup, then restarts into the new one. When run at a terminal, it checks once a day
               and shows a banner when an update is waiting. The daily check can be turned off in Settings.
@@ -17,7 +17,8 @@ v1.4.6      - PATCH: New main menu item (u) checks GitHub for a newer version, s
               against the release key in its own key block, with the same check it uses on updates. A verified
               copy shows the date and version it was signed, its file name and project, and the key that signed it.
             - PATCH: If the copy was changed after it was signed, it reads NOT VALID with the reason. A red banner
-              above the title asks you to reinstall it from GitHub.
+              above the title asks you to reinstall it from GitHub. SIGMON will continue working after you
+              acknowledge with a y/n so that you don't lose access to your project(s).
 
 v1.4.2      - PATCH: Each file now carries a #Signature: line with the project, file name, version, signing
               algorithms and key fingerprints. Both signatures cover it, so it can't be changed afterwards. The
