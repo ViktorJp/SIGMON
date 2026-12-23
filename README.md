@@ -11,7 +11,7 @@ SIGMON (`signing/sigmon.sh`) signs shell scripts and web pages so that copies of
 a file really came from you and wasn't changed on the way. This guide describes SIGMON v1.4.0; its screenshots show made-up
 keys, projects and paths.
 
-SIGMON runs on your PC in Git Bash, or any POSIX shell with openssl. Signing ECDSA needs OpenSSL 3.2 or later (for
+SIGMON ideally runs on your PC in Git Bash, or any POSIX shell with openssl. Signing ECDSA needs OpenSSL 3.2 or later (for
 deterministic signatures), and ML-DSA and SLH-DSA need 3.5 or later. The machines that only check signatures can use any
 OpenSSL version for ECDSA and RSA-PSS; checking ML-DSA or SLH-DSA needs 3.5 or later there too.
 
