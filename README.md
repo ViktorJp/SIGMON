@@ -1,4 +1,4 @@
-# SIGMON v1.4.1
+# SIGMON v1.4.2
 Asuswrt-Merlin Secure Script Signature and Authentication Tool
 Released: 2026-Dec-22
 
