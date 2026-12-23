@@ -39,7 +39,7 @@
 #   <key folder>/retired/                               : keys that were replaced, cancelled or deleted (retired)
 # ============================================================================================================================
 
-toolversion="1.4.0"
+toolversion="1.4.2"
 sigmonhome="${SIGMON_HOME:-$HOME/.sigmon}"
 cfgfile="$sigmonhome/sigmon.cfg"
 projdir="$sigmonhome/projects"
@@ -49,6 +49,10 @@ pqlist="mldsa44 mldsa65 mldsa87 slhsha2128s slhsha2128f slhsha2192s slhsha2192f 
 methodlist="$classiclist $pqlist"  # every key type; a new one adds its name to a list above and a branch in each m* function
 schemelist="ecdsa rsapss ecdsa384 ecdsa384+mldsa87"  # the signing methods offered first; any ECDSA/RSA type, alone or with a post-quantum type, or a post-quantum type alone is valid
 oldkeyreleases=2  # releases signed after a method switch before SIGMON asks to take the old key out of the key block
+keyiter=600000  # PBKDF2-HMAC-SHA256 iterations protecting a private key file (openssl genpkey's own default is 2048)
+sighdrver="sigmon/1"  # the format word that starts the signed Signature line SIGMON writes above the Signed line
+nl='
+'  # a line break, separating the lines of a step's text in the release flow (flowshow prints each on its own line)
 
 # Defaults, overridden by sigmon.cfg
 keydir=""
@@ -785,54 +789,81 @@ haskey() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# sigparts $1=file [$2=hash|html, else from the name] finds its signature parts: sp_std (main block's first line, 0 for none), sp_pq (post-quantum section's first line, 0 for none), sp_pqb/sp_pqe (its marker lines), sp_tag; 0 ok, 1 malformed, 3 no signature
+# sigparts $1=file [$2=hash|html, else from the name] finds its signature parts: sp_std (main block's first line, 0 for none), sp_pq (post-quantum section's first line, 0 for none), sp_pqb/sp_pqe (its marker lines), sp_tag; 0 ok, 1 malformed (sp_bad: the marker line), 3 no signature
 
 sigparts() {
   local r h=0 t="$2"
   [ -n "$t" ] || { ftype "$1"; t="$ft"; }
   [ "$t" = "html" ] && h=1
-  r="$(awk -v html="$h" -v sb="$sigbegin" '
+  r="$(awk -v html="$h" -v sb="$sigbegin" -v se="$sigend" '
     { l[NR] = $0; sub(/\r$/, "", l[NR]); if (!n && l[NR] == sb) n = NR }
     END {
       std = 0
       if (n) {
         std = n
-        if (html) { if (n < 2 || l[n - 1] != "<!--") { print 1; exit } std = n - 1 }
+        if (html) { if (n < 2 || l[n - 1] != "<!--" || l[NR] != "-->") { print 1, n; exit } std = n - 1; last = NR - 1 } else last = NR
+        if (last <= n || l[last] != se) { print 1, n; exit }
+        for (i = n; i <= last; i++) if (l[i] !~ /^#/) { print 1, n; exit }
         e = std - 1
       } else e = NR
       pq = 0; pqb = 0; tag = "-"
       if (html) { if (e >= 1 && l[e] == "-->") e--; else e = 0 }
       if (e >= 1 && l[e] ~ /^#-----END [A-Za-z0-9-]+ SIGNATURE-----$/) {
         tag = l[e]; sub(/^#-----END /, "", tag); sub(/ SIGNATURE-----$/, "", tag)
-        for (i = e - 1; i >= 1; i--) { if (l[i] == "#-----BEGIN " tag " SIGNATURE-----") break; if (l[i] !~ /^#/) { print 1; exit } }
-        if (i < 1) { print 1; exit }
+        for (i = e - 1; i >= 1; i--) { if (l[i] == "#-----BEGIN " tag " SIGNATURE-----") break; if (l[i] !~ /^#/) { print 1, e; exit } }
+        if (i < 1) { print 1, e; exit }
         pqb = i; pq = i
-        if (html) { if (i < 2 || l[i - 1] != "<!--") { print 1; exit } pq = i - 1 }
+        if (html) { if (i < 2 || l[i - 1] != "<!--") { print 1, i; exit } pq = i - 1 }
       } else e = 0
       if (!n && !pq) { print 3; exit }
       print 0, std, pq, pqb, e, tag
     }' "$1" 2>/dev/null)"
   set -- $r
+  sp_bad=""
+  if [ "${1:-1}" != "0" ]; then sp_bad="$2"; set -- "${1:-1}"; fi
   sp_std="${2:-0}"; sp_pq="${3:-0}"; sp_pqb="${4:-0}"; sp_pqe="${5:-0}"; sp_tag="${6:--}"
   [ "$sp_tag" = "-" ] && sp_tag=""
   return "${1:-1}"
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# stripsig $1=file $2=output writes the content without its signature (the main block, any post-quantum section) and its Signed line
+# stripsig $1=file $2=output writes the content without its signature (the main block, any post-quantum section), Signed and Signature lines; 1 when the signature is malformed
 
 stripsig() {
-  local n end
+  local end
   sigparts "$1"
   case "$?" in
     3) cp "$1" "$2"; return 0 ;;
     0) end=$((sp_std - 1)); [ "$sp_pq" -gt 0 ] && end=$((sp_pq - 1)) ;;
-    *) n="$(grep -n "^$sigbegin\$" "$1" | head -n 1 | cut -d: -f1)"
-       [ -n "$n" ] || { cp "$1" "$2"; return 0; }
-       end=$((n - 1))
-       [ "$(sed -n "${end}p" "$1")" = "<!--" ] && end=$((end - 1)) ;;
+    *) return 1 ;;
   esac
-  head -n "$end" "$1" | awk '{ l[NR] = $0 } END { if (l[NR] ~ /^(#Signed: |<!-- Signed: )/) NR--; for (i = 1; i <= NR; i++) print l[i] }' > "$2"
+  head -n "$end" "$1" | awk '{ l[NR] = $0 } END { n = NR; if (l[n] ~ /^(#Signed: |<!-- Signed: )/) { n--; if (l[n] ~ /^(#Signature: |<!-- Signature: )sigmon\//) n-- } for (i = 1; i <= n; i++) print l[i] }' > "$2"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# droppedline $1=source $2=lines kept prints the first line number past those that isn't part of an old signature (nothing when none)
+
+droppedline() {
+  awk -v k="$2" 'NR > k { sub(/\r$/, ""); if ($0 !~ /^#/ && $0 != "<!--" && $0 != "-->" && $0 !~ /^<!-- (Signed|Signature): .* -->$/) { print NR; exit } }' "$1"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# malg $1=ECDSA/RSA key type prints its algorithm name for the Signature line
+
+malg() {
+  case "$1" in
+    ecdsa) echo "ecdsa-p256-sha256" ;;
+    ecdsa384) echo "ecdsa-p384-sha384" ;;
+    ecdsa521) echo "ecdsa-p521-sha512" ;;
+    rsapss) echo "rsa-pss-sha256-salt32" ;;
+  esac
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# sighdr $1=file prints the words of its signed Signature line (format, project, file, version, algorithms, key fingerprints)
+
+sighdr() {
+  sed -n 's/^#Signature: \(sigmon\/[0-9][0-9]* .*\)$/\1/p; s/^<!-- Signature: \(sigmon\/[0-9][0-9]* .*\) -->$/\1/p' "$1" 2>/dev/null | tail -n 1
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -985,8 +1016,82 @@ genkeypair() {
   if ! printf '%s\n' "$p1" | ossl pkey -in "$k" -passin stdin -pubout 2>/dev/null | tr -d '\r' > "$p" || [ ! -s "$p" ]; then
     say fail "openssl could not write the public key."; return 1
   fi
+  rewrapkey "$k" "$p1" "$p" || say warn "The private key could not be re-protected with $(commas "$keyiter") iterations; it keeps openssl's default (2,048)."
   keycachereset
   return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# commas $1=number prints it with thousands separators
+
+commas() {
+  echo "$1" | awk '{ s = $0; o = ""; while (length(s) > 3) { o = "," substr(s, length(s) - 2) o; s = substr(s, 1, length(s) - 3) } print s o }'
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# keykdf $1=private key file sets kdf (pbkdf2, scrypt, other, or none for an unencrypted key) and kdfiter (PBKDF2 iterations)
+
+keykdf() {
+  local r
+  kdf="none"; kdfiter=""
+  head -n 1 "$1" 2>/dev/null | grep -q 'ENCRYPTED' || return 0
+  r="$(ossl asn1parse -in "$1" 2>/dev/null | tr -d '\r' | awk '
+    /OBJECT +:id-scrypt/ { print "scrypt"; exit }
+    /OBJECT +:PBKDF2/ { p = 1; next }
+    p && /INTEGER +:/ { h = toupper($NF); sub(/^:/, "", h); v = 0
+      for (i = 1; i <= length(h); i++) v = v * 16 + index("0123456789ABCDEF", substr(h, i, 1)) - 1
+      print "pbkdf2", v; exit }')"
+  set -- $r
+  kdf="${1:-other}"; kdfiter="$2"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# rewrapkey $1=private key file $2=passphrase $3=public key file re-encrypts it with $keyiter PBKDF2 iterations, same passphrase, replacing it only once the new file opens and holds the same key
+
+rewrapkey() {
+  local k="$1" pw="$2" pub="$3"
+  rm -f "$k.rw" "$k.rw2" "$k.rwpub"
+  if ! printf '%s\n%s\n' "$pw" "$pw" | ossl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 -iter "$keyiter" -in "$k" -passin stdin -passout stdin -out "$k.rw" >/dev/null 2>&1; then
+    rm -f "$k.rw"; return 1
+  fi
+  tr -d '\r' < "$k.rw" > "$k.rw2"; rm -f "$k.rw"
+  chmod 600 "$k.rw2" 2>/dev/null
+  printf '%s\n' "$pw" | ossl pkey -in "$k.rw2" -passin stdin -pubout 2>/dev/null | tr -d '\r' > "$k.rwpub"
+  keykdf "$k.rw2"
+  if [ "$kdf" != "pbkdf2" ] || [ "$kdfiter" != "$keyiter" ] || [ ! -s "$k.rwpub" ] || [ "$(pubfingerprint "$k.rwpub")" != "$(pubfingerprint "$pub")" ]; then
+    rm -f "$k.rw2" "$k.rwpub"; return 1
+  fi
+  rm -f "$k.rwpub"
+  mv -f "$k.rw2" "$k"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# offerrewrap $@=key types just used offers, at a terminal and once per key per run, to re-protect an unlocked private key that uses fewer than $keyiter iterations
+
+offerrewrap() {
+  local m pw asked
+  for m in "$@"; do
+    [ -n "$m" ] || continue
+    eval "pw=\${signpass_$m:-}; asked=\${rewrapasked_$m:-}"
+    [ -n "$pw" ] && [ -z "$asked" ] || continue
+    eval "rewrapasked_$m=1"
+    mkeypaths "$m"; keykdf "$mk"
+    [ "$kdf" = "pbkdf2" ] && [ "${kdfiter:-0}" -gt 0 ] && [ "$kdfiter" -lt "$keyiter" ] || continue
+    if [ "$interactive" != "1" ]; then
+      say info "Your $(mshort "$m") key file is protected with $(commas "$kdfiter") PBKDF2 iterations; signing at a terminal offers to raise that to $(commas "$keyiter")."
+      continue
+    fi
+    hl "Your $(mshort "$m") private key file is protected with $(commas "$kdfiter") PBKDF2 iterations, openssl's default. With $(commas "$keyiter"),"
+    hl "someone who copies the file needs about $((keyiter / kdfiter)) times longer per passphrase guess. The passphrase and the key stay"
+    hl "the same, so no project changes. Backups made before stay at $(commas "$kdfiter"): make a new backup (Keys, b) and destroy the old ones."
+    if askyn "  Re-protect $mk now?"; then
+      if rewrapkey "$mk" "$pw" "$mp"; then say ok "$mk: now protected with $(commas "$keyiter") iterations (same passphrase, same key)"
+      else say fail "$mk could not be re-protected; it was left as it was."; fi
+    else
+      say info "Left as it was. SIGMON asks again the next time you sign with it."
+    fi
+    echo ""
+  done
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -1510,21 +1615,21 @@ flowstate() {
       mkeyinfo "$m"; mnames "$m"
       if [ ! -f "$mk" ] || [ ! -f "$mp" ]; then miss="${miss:+$miss and }$ms"
       elif [ "$mtype" != "$m" ]; then wrong="${mp##*/} is not a $ms key"
-      else kl="${kl:+$kl, }$ms key $mfps..."; [ -f "$mnk" ] && nk=1; fi
+      else kl="$kl$nl$ms key $mfps..."; [ -f "$mnk" ] && nk=1; fi
     done
-    case "$p_method" in *+*) ;; *) kl="key $mfps..." ;; esac
+    case "$p_method" in *+*) kl="$pms$kl" ;; *) kl="$pms, key $mfps..." ;; esac
     if [ -n "$miss" ]; then fsset 1 block "no $miss key yet" "SIGMON makes it in this step"
     elif [ -n "$wrong" ]; then fsset 1 block "$wrong" "check the key set under Tools, Settings"
     else
-      v="$pms, $kl"
-      [ -n "$p_nextmethod" ] && v="$v; switching to $pns (step 1 shows where the switch is)"
-      [ -n "$nk" ] && v="$v; a new key is waiting (Keys, k on the main menu, then c)"
+      v="$kl"
+      [ -n "$p_nextmethod" ] && v="$v${nl}switching to $pns (step 1 shows where the switch is)"
+      [ -n "$nk" ] && v="$v${nl}a new key is waiting (Keys, k on the main menu, then c)"
       if [ -n "$p_oldmethod" ]; then
         oldkeycount; mnames "$p_oldmethod"
         if [ "$ok_n" -ge "$oldkeyreleases" ]; then
-          fsset 1 warn "$v; the old $ms key is still in the key block after $ok_n releases" "take it out now: step 1 (1 at the prompt below)"
+          fsset 1 warn "$v$nl$ms old key still in the key block after $ok_n releases" "take it out now: step 1 (1 at the prompt below)"
         else
-          fsset 1 done "$v; old $ms key kept in the key block ($ok_n of $oldkeyreleases releases since the switch)"
+          fsset 1 done "$v$nl$ms old key kept in the key block ($ok_n of $oldkeyreleases releases since the switch)"
         fi
       else fsset 1 done "$v"; fi
     fi
@@ -1606,7 +1711,7 @@ flowstate() {
 # flowshow $1=status (adds what to do under open steps) $2=step being worked on prints the seven steps with their state
 
 flowshow() {
-  local i tag text d c w mark
+  local i tag text d c w mark ln
   for i in 1 2 3 4 5 6 7; do
     eval "tag=\$fs_tag$i text=\$fs_text$i d=\$fs_do$i"
     case "$tag" in
@@ -1620,7 +1725,12 @@ flowshow() {
     esac
     fsname "$i"
     if [ "$i" = "$2" ]; then mark="${CYellow}>${CClear}"; else mark=" "; fi
-    printf "  %b %s  %-15s ${c}%-9s${CClear} %s\n" "$mark" "$i" "$fsn" "$w" "$text"
+    ln="${text%%"$nl"*}"
+    printf "  %b %s  %-15s ${c}%-9s${CClear} %s\n" "$mark" "$i" "$fsn" "$w" "$ln"
+    while [ "$ln" != "$text" ]; do
+      text="${text#*"$nl"}"; ln="${text%%"$nl"*}"
+      printf "%33s%s\n" "" "$ln"
+    done
     if [ "$1" = "status" ] && [ -n "$d" ]; then
       case "$tag" in block|fix|ask|warn) printf "                                 ${CDkGray}-> %s${CClear}\n" "$d" ;; esac
     fi
@@ -2345,18 +2455,28 @@ replacecheck() {
 # callexample shows how a script calls releasesigverify on a downloaded update
 
 callexample() {
+  local sn="" f
+  for f in $p_files; do case "$f" in *.[Ss][Hh]) sn="$f"; break ;; esac; done
+  sn="${sn:-myscript.sh}"
   echo ""
   hl "Your script calls it on a downloaded update before installing it, for example:"
   echo ""
-  hl "       releasesigverify \"\$newcopy\" sh"
+  hl "       releasesigverify \"\$newcopy\" sh \"\" $sn"
   hl "       case \$? in"
-  printf "           %-58s # %s\n" '0) mv -f "$newcopy" "$script" ;;' "genuine: install it"
-  printf "           %-58s # %s\n" '1) rm -f "$newcopy"; echo "Update refused: $relsigerr" ;;' "altered: don't install it"
-  printf "           %-58s # %s\n" '*) echo "Update could not be checked: $relsigerr" ;;' "unsigned, or no openssl: your choice"
+  printf "           %-58s # %s\n" '0) mv -f "$newcopy" "$script" ;;' "genuine, signed as $sn: install it"
+  printf "           %-58s # %s\n" '*) rm -f "$newcopy"; echo "Update refused: $relsigerr" ;;' "anything else: don't install it"
   hl "       esac"
   echo ""
-  hl "For a web page, use asp in place of sh. It returns 0 genuine, 1 altered, 2 no openssl, 3 unsigned, 4 no key, and"
-  hl "\$relsigerr says why for anything but 0."
+  hl "Install only on 0. Whoever can replace your download can leave the signature out (3, unsigned), or add a fake"
+  hl "post-quantum section that older openssl can't read (2, can't check here); a router without openssl then updates by hand."
+  hl "The name refuses a file you signed for another script with the same key. To refuse an older release too, compare the"
+  hl "new copy's version line with your own. For a web page use asp and the page's name. Codes: 0 genuine, 1 altered or"
+  hl "signed as another file, 2 can't check here, 3 unsigned, 4 no key; \$relsigerr says why for anything but 0."
+  if [ -n "$kb_chkfile" ] && [ -f "$p_sourcedir/$kb_chkfile" ] && ! sed -n '/^releasesigverify()/,/^}/p' "$p_sourcedir/$kb_chkfile" | grep -q 'relsigfile='; then
+    echo ""
+    say warn "The check in $kb_chkfile is from an earlier SIGMON and ignores the name. sh signing/sigmon.sh -snippet $p_name prints"
+    say info "the current one (from the line relsigopensslpaths= down) to put in its place."
+  fi
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -2621,6 +2741,13 @@ presignfile() {
   if [ "$t" = "none" ]; then say fail "$n: $typesonly"; psbad=1; return; fi
   if ! tr -d '\000' < "$f" | cmp -s - "$f"; then say fail "$n: holds binary data; SIGMON signs text files only"; psbad=1; return; fi
   if [ "$(tr -dc '\r' < "$f" | wc -c)" -ne 0 ]; then say fail "$n: has CRLF line endings; convert to LF first"; psbad=1; else say ok "$n: LF line endings"; fi
+  sigparts "$f" "$t"
+  if [ "$?" -eq 1 ]; then
+    say fail "$n: line $sp_bad is a signature marker line, but what follows it is not a complete signature at the end of the file"
+    say info "Signing would cut the file at that line. Change the line (for example, build it from two strings), or remove a"
+    say info "damaged old signature by hand, then sign again."
+    psbad=1
+  fi
   chk="$(syntaxcmd "$f")"
   if [ -n "$chk" ]; then
     if $chk "$f" >/dev/null 2>&1; then say ok "$n: $chk"; else say fail "$n: $chk reports a syntax error"; psbad=1; fi
@@ -2659,7 +2786,7 @@ presignfile() {
 # signone $1=source $2=output $3=label $4=ECDSA/RSA key type or empty $5=post-quantum key type or empty signs (post-quantum section first), verifies, tamper-tests and writes one file: 0 PASS, 1 FAIL
 
 signone() {
-  local src="$1" out="$2" n="$3" m="$4" q="$5" t d tmp now v sl chk rc pass="" qpass mkc="" mpc="" tag="" last hfp hpq
+  local src="$1" out="$2" n="$3" m="$4" q="$5" t d tmp now v sl chk rc pass="" qpass mkc="" mpc="" tag="" last hfp hpq kept bad hdr
   if [ -n "$m" ]; then
     mkeypaths "$m"; mkc="$mk"; mpc="$mp"
     eval "pass=\${signpass_$m:-}"
@@ -2669,12 +2796,22 @@ signone() {
   d="$work/s.$$"
   rm -rf "$d"; mkdir -p "$d"
   tmp="$d/signed"
-  stripsig "$src" "$d/body"
+  if ! stripsig "$src" "$d/body"; then say fail "$n: its old signature is damaged or not at the end of the file; nothing was signed"; rm -rf "$d"; return 1; fi
+  kept="$(grep -c '' "$d/body")"
+  bad="$(droppedline "$src" "$kept")"
+  if [ -n "$bad" ]; then say fail "$n: signing would drop line $bad, which is not part of an old signature; nothing was signed"; rm -rf "$d"; return 1; fi
+  bad=$(($(grep -c '' "$src") - kept))
+  [ "$bad" -gt 0 ] && say ok "$n: its old signature ($bad lines from line $((kept + 1))) was taken off first"
   [ -s "$d/body" ] && [ -n "$(tail -c 1 "$d/body")" ] && echo "" >> "$d/body"
+  cp "$d/body" "$d/content"
   now="$(date -u +'%Y-%m-%d %H:%M:%S')"
   v="$(fileversion "$src")"
   sl="$now UTC${v:+ (v$v)}"
-  if [ "$t" = "html" ]; then echo "<!-- Signed: $sl -->" >> "$d/body"; else echo "#Signed: $sl" >> "$d/body"; fi
+  hdr="$sighdrver${sigproj:+ project=$sigproj} file=$(basename "$out")${v:+ version=$v}"
+  [ -n "$m" ] && hdr="$hdr sig=$(malg "$m") key=sha256:$(pubfingerprint "$mpc")"
+  if [ -n "$q" ]; then mkeypaths "$q"; hdr="$hdr pq=$(mpqtag "$q") pqkey=sha256:$(pubfingerprint "$mp")"; fi
+  if [ "$t" = "html" ]; then printf '<!-- Signature: %s -->\n<!-- Signed: %s -->\n' "$hdr" "$sl" >> "$d/body"
+  else printf '#Signature: %s\n#Signed: %s\n' "$hdr" "$sl" >> "$d/body"; fi
   : > "$d/keys.pem"
   [ -n "$m" ] && tr -d '\r' < "$mpc" >> "$d/keys.pem"
   if [ -n "$q" ]; then
@@ -2739,6 +2876,9 @@ signone() {
     if [ -n "$q" ] && [ -n "$m" ]; then say ok "$n: a copy with one character changed reads BAD for both signatures, as it should"
     else say ok "$n: a copy with one character changed reads BAD, as it should"; fi
   else say fail "$n: a tampered copy did not read BAD"; rm -rf "$d"; return 1; fi
+  kept="$(grep -c '' "$d/content")"
+  if head -n "$kept" "$tmp" | cmp -s - "$d/content"; then say ok "$n: nothing was dropped: the signed copy holds all $kept lines, then the signature"
+  else say fail "$n: the signed copy does not hold the whole file"; rm -rf "$d"; return 1; fi
   mkdir -p "$(dirname "$out")"
   if ! cp "$tmp" "$out.tmp" || ! mv -f "$out.tmp" "$out"; then
     say fail "$n: could not write $out"; rm -f "$out.tmp"; rm -rf "$d"; return 1
@@ -2903,7 +3043,9 @@ signrun() {
     echo ""
   done
   [ "$fails" -eq 0 ] && oldkeynote
-  finishsign "$fails" "$p_releasedir"
+  finishsign "$fails" "$p_releasedir" || return 1
+  offerrewrap "$ps_c" "$ps_q"
+  return 0
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -2939,7 +3081,9 @@ signsingle() {
   sigproj=""; signone "$f" "$out" "$(basename "$f")" "$sc" "$sq"
   rc=$?
   echo ""
-  finishsign "$rc" "$d"
+  finishsign "$rc" "$d" || return 1
+  offerrewrap "$sc" "$sq"
+  return 0
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -2971,7 +3115,7 @@ vsignfile() {
 # vverify $@=files checks signed files against every public key on this PC (each method, current and next)
 
 vverify() {
-  local f t rc worst=0 keys
+  local f t rc worst=0 keys h
   needcfg || return 1
   [ -n "$(methodswithkeys)" ] || { say fail "No public key on this PC yet."; return 1; }
   if [ "$#" -eq 0 ]; then
@@ -2998,7 +3142,9 @@ vverify() {
       0) if [ "$vcl" = "0" ]; then say ok "$f: signature good ($(mshort "$vmethod") key $vfp)"; fi
          if [ "$vpq" = "0" ]; then say ok "$f: post-quantum signature good ($(mshort "$vpqmethod") key $vpqfp)"
          elif [ "$vpqsec" = "1" ]; then say warn "$f: its $sp_tag signature was not checked (no $sp_tag key on this PC)"; fi
-         say info "Signed: $(signedline "$f")" ;;
+         say info "Signed: $(signedline "$f")"
+         h="$(sighdr "$f")"
+         if [ -n "$h" ]; then say info "Signature line: $h"; else say info "No Signature line (signed by an earlier SIGMON): it doesn't name its file"; fi ;;
       3) say fail "$f: no signature block"; worst=1 ;;
       *) say fail "$f: signature BAD (the file was changed after signing, or another key signed it)"; worst=1 ;;
     esac
@@ -3026,7 +3172,7 @@ releasepubkeys()
 }
 @@PART check
 # ===== Release signature: update check (added by SIGMON v@VER@) =====
-# releasesigverify <file> sh|asp checks a downloaded copy: 0 genuine, 1 altered (refuse it), 2 can't check here, 3 unsigned, 4 no key
+# releasesigverify <file> sh|asp [key file] [name] checks a downloaded copy: 0 genuine, 1 altered or signed as another file, 2 can't check here, 3 unsigned, 4 no key; install an update only on 0
 
 relsigopensslpaths="/usr/sbin/openssl /usr/bin/openssl /opt/bin/openssl"  # where to look for openssl (any version checks ECDSA and RSA-PSS; one with ML-DSA/SLH-DSA, 3.5+, is preferred)
 
@@ -3044,12 +3190,12 @@ relsigopenssl()
 
 @@PART verify
 # -------------------------------------------------------------------------------------------------------------------------
-# releasesigverify $1=file $2=sh|asp [$3=key file] returns 0 valid, 1 not valid, 2 can't check here, 3 no signature, 4 no key; a post-quantum key is required to match where openssl can read it
+# releasesigverify $1=file $2=sh|asp [$3=key file] [$4=file name it must be signed as] returns 0 valid, 1 not valid, 2 can't check here, 3 no signature, 4 no key; a post-quantum key is required to match where openssl can read it
 
 releasesigverify()
 {
-  local f="$1" t="$2" keys="$3" o b n e last start d="/tmp/relsig.$$" i k kind tag kt txt dg po rc=1 h=0 clok=0 pqt=0 pb ps ok=1
-  relsigfp=""; relsigpqfp=""; relsigpq=0; relsigpqkind=""; relsigsigned=""; relsigerr=""
+  local f="$1" t="$2" keys="$3" want="$4" o b n e last start d="/tmp/relsig.$$" i k kind tag kt txt dg po rc=1 h=0 clok=0 pqt=0 pb ps ok=1 hd
+  relsigfp=""; relsigpqfp=""; relsigpq=0; relsigpqkind=""; relsigsigned=""; relsigerr=""; relsigfile=""; relsigproject=""
   rm -rf "$d"
   mkdir -p "$d" || { relsigerr="could not create $d"; return 1; }
   if [ -z "$keys" ]; then keys="$d/keys"; @KEYFN@ > "$keys"; fi
@@ -3127,8 +3273,17 @@ releasesigverify()
     elif [ "$pqt" -eq 1 ] && [ "$relsigpq" != "1" ]; then rc=1; relsigerr="its post-quantum signature is missing or does not match"
     elif [ -z "$n" ] && [ "$relsigpq" != "1" ]; then rc=2; relsigerr="its only signature is post-quantum ($tag), which needs OpenSSL 3.5 or later"
     else rc=0; relsigerr=""; [ -n "$n" ] || relsigfp="$relsigpqfp"; fi
-    [ "$rc" -eq 0 ] || { relsigfp=""; relsigpqfp=""; relsigpq=0; relsigpqkind=""; }
-    [ "$rc" -eq 0 ] && relsigsigned="$(tail -n 1 "$d/pqbody" | tr -d '\r' | sed -n 's/^#Signed: \(.*\)$/\1/p; s/^<!-- Signed: \(.*\) -->$/\1/p')"
+    if [ "$rc" -eq 0 ]; then
+      relsigsigned="$(tail -n 1 "$d/pqbody" | tr -d '\r' | sed -n 's/^#Signed: \(.*\)$/\1/p; s/^<!-- Signed: \(.*\) -->$/\1/p')"
+      hd="$(tail -n 2 "$d/pqbody" | head -n 1 | tr -d '\r' | sed -n 's/^#Signature: \(sigmon\/[0-9][0-9]* .*\)$/\1/p; s/^<!-- Signature: \(sigmon\/[0-9][0-9]* .*\) -->$/\1/p')"
+      relsigfile="$(printf '%s\n' "$hd" | sed -n 's/.* file=\([^ ]*\).*/\1/p')"
+      relsigproject="$(printf '%s\n' "$hd" | sed -n 's/.* project=\([^ ]*\).*/\1/p')"
+      if [ -n "$want" ] && [ "$relsigfile" != "$want" ]; then
+        rc=1; relsigerr="it was signed as $relsigfile, not $want"
+        [ -n "$relsigfile" ] || relsigerr="its signature does not name the file it was signed for, so it can't be taken as $want"
+      fi
+    fi
+    [ "$rc" -eq 0 ] || { relsigfp=""; relsigpqfp=""; relsigpq=0; relsigpqkind=""; relsigsigned=""; relsigfile=""; relsigproject=""; }
   fi
   rm -rf "$d"
   return "$rc"
@@ -3404,6 +3559,13 @@ keyrow() {
   printf "    ${CGreen}(%s)${CClear} ${CWhite}%-22s${CClear} %-46s made %s\n" "$1" "$ms" "${msb:+$msb-bit security}${mcat:+, NIST category $mcat}" "${kd:-?}"
   printf "        ${CDkGray}fingerprint ${CClear} ${CGreen}%s${CClear}\n" "$mfp"
   printf "        ${CDkGray}files       ${CClear} %b\n" "$b.key (private, $enc), $b.pub (public)"
+  keykdf "$mk"
+  case "$kdf" in
+    pbkdf2) if [ "${kdfiter:-0}" -ge "$keyiter" ]; then printf "        ${CDkGray}protection  ${CClear} %s\n" "passphrase, PBKDF2-SHA256 with $(commas "$kdfiter") iterations"
+            else printf "        ${CDkGray}protection  ${CClear} ${CYellow}%s${CClear}\n" "passphrase, PBKDF2-SHA256 with $(commas "$kdfiter") iterations (openssl's default): signing offers $(commas "$keyiter")"; fi ;;
+    scrypt) printf "        ${CDkGray}protection  ${CClear} %s\n" "passphrase, scrypt" ;;
+    other) printf "        ${CDkGray}protection  ${CClear} %s\n" "passphrase" ;;
+  esac
   k="lsk_$(printf '%.16s' "$mfp" | tr -c 'A-Za-z0-9' '_')"
   eval "v=\${$k:-}"
   if [ -n "$v" ]; then printf "        ${CDkGray}last signed ${CClear} %s UTC, %s\n" "${v%%|*}" "${v#*|}"
@@ -3647,19 +3809,21 @@ vhelp() {
     hl "  releasepubkeys()      prints your public key(s). Any check needs it; never edit the key lines by hand"
     hl "  relsigopensslpaths    where to look for openssl on the router (/usr/sbin, /usr/bin, /opt/bin)"
     hl "  relsigopenssl()       prints the first openssl found there"
-    hl "  releasesigverify()    releasesigverify <file> sh|asp [key file] checks a file's signature and returns"
-    hl "                        0 genuine, 1 altered or signed by another key, 2 can't check here (no openssl, or a"
-    hl "                        post-quantum signature without OpenSSL 3.5), 3 unsigned, 4 no key. It sets \$relsigerr"
-    hl "                        (why, for anything but 0), \$relsigfp (the key's fingerprint) and \$relsigsigned (the Signed line)"
+    hl "  releasesigverify()    releasesigverify <file> sh|asp [key file] [name] checks a file's signature and returns"
+    hl "                        0 genuine, 1 altered, signed by another key or (with a name) signed as another file, 2 can't"
+    hl "                        check here (no openssl, or a post-quantum signature without OpenSSL 3.5), 3 unsigned, 4 no key."
+    hl "                        It sets \$relsigerr (why, for anything but 0), \$relsigfp (the key's fingerprint), \$relsigsigned"
+    hl "                        (the Signed line) and \$relsigfile/\$relsigproject (from the Signature line SIGMON writes)"
     echo ""
     printf "  ${CWhite}%s${CClear}\n" "Using it in your script"
-    hl "Check a downloaded update before installing it (the check that protects your users):"
-    printf "      %s\n" 'releasesigverify "$newcopy" sh'
+    hl "Check a downloaded update before installing it, and install it only on 0 (the check that protects your users):"
+    printf "      %s\n" 'releasesigverify "$newcopy" sh "" myscript.sh'
     printf "      %-62s ${CDkGray}# %s${CClear}\n" 'case $? in' ""
-    printf "        %-60s ${CDkGray}# %s${CClear}\n" '0) mv -f "$newcopy" "$script" ;;' "genuine: install it"
-    printf "        %-60s ${CDkGray}# %s${CClear}\n" '1) rm -f "$newcopy"; echo "Update refused: $relsigerr" ;;' "altered: don't install it"
-    printf "        %-60s ${CDkGray}# %s${CClear}\n" '*) echo "Update not checked: $relsigerr" ;;' "unsigned, or no openssl: your choice"
+    printf "        %-60s ${CDkGray}# %s${CClear}\n" '0) mv -f "$newcopy" "$script" ;;' "genuine, signed as myscript.sh: install it"
+    printf "        %-60s ${CDkGray}# %s${CClear}\n" '*) rm -f "$newcopy"; echo "Update refused: $relsigerr" ;;' "altered, unsigned or unchecked: refuse it"
     printf "      %s\n" 'esac'
+    hl "An unsigned copy (3) or one that can't be checked (2) could be anyone's. To refuse an older release too, compare the"
+    hl "new copy's version line with your own before installing it."
     hl "Check the script itself, for example at startup or from a menu item (the practice script's selfcheck does this):"
     printf "      %s\n" 'releasesigverify "$0" sh'
     printf "      %-62s ${CDkGray}# %s${CClear}\n" 'case $? in' ""
@@ -4238,3 +4402,5 @@ case "$1" in
     vmenu ;;
   *) echo "Unknown option: $1 (sh signing/sigmon.sh -h lists them)"; exit 1 ;;
 esac
+
+exit 0
