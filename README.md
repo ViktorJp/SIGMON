@@ -2,7 +2,7 @@
 Asuswrt-Merlin Secure Script Signature and Authentication Tool
 Released: 2026-Dec-22
 
-<img width="2116" height="1558" alt="sigmon-main-menu" src="https://github.com/user-attachments/assets/3f568735-2a46-4a0f-8b7f-81e923185bbe" />
+![The main menu, with three example projects: one switching keys through a bridge release, one with a step to do, one ready](screenshots/sigmon-main-menu.png)
 
 # SIGMON - release signing for your scripts
 
