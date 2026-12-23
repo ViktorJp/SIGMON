@@ -1,4 +1,4 @@
-v2.4.1      - PATCH: Each file now carries a #Signature: line with the project, file name, version, signing
+v1.4.2      - PATCH: Each file now carries a #Signature: line with the project, file name, version, signing
               algorithms and key fingerprints. Both signatures cover it, so it can't be changed afterwards. The
               -verify switch shows the current entry.
             - PATCH: The check code SIGMON adds to a script takes an optional file name, and refuses a release that
@@ -13,4 +13,4 @@ v2.4.1      - PATCH: Each file now carries a #Signature: line with the project, 
             - PATCH: Step 1 now lists the method, each key and any old key kept during a switch on lines of their
               own, so the line no longer wraps.
 
-v2.4.0      - Initial Release
+v1.4.0      - Initial Release
