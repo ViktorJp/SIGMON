@@ -2,6 +2,12 @@ v1.4.9      - PATCH: New main menu item (u) checks GitHub for a newer version, s
               installs it. It installs only a release signed with the key in SIGMON's own key block. It keeps the
               old copy as a backup, then restarts into the new one. When run at a terminal, it checks once a day
               and shows a banner when an update is waiting. The daily check can be turned off in Settings.
+            - PATCH: New Settings item (5) can store your passphrases, so you don't have to type them each time you
+              sign. It is off by default, and a stored passphrase is NOT secure: it is kept in sigmon.cfg as base64 
+              text, which anyone who can read that file can turn back into your passphrase. SIGMON explains this
+              and asks y/n before turning it on. Turning it off erases every stored passphrase.
+            - PATCH: A passphrase is stored the next time you type it, and is only ever used for its own key.
+              Settings and the Keys screen show in yellow which keys have one stored.
             - PATCH: A key folder or file typed as C:\... is now converted even when the shell has no 'which', as
               in MSYS2, Cygwin or WSL. If a path can't be converted, SIGMON says so and lists the forms that shell
               accepts.
@@ -19,14 +25,8 @@ v1.4.9      - PATCH: New main menu item (u) checks GitHub for a newer version, s
             - PATCH: If the copy was changed after it was signed, it reads NOT VALID with the reason. A red banner
               above the title asks you to reinstall it from GitHub. SIGMON will continue working after you
               acknowledge with a y/n so that you don't lose access to your project(s).
-            - PATCH: New Settings item (5) can store your passphrases, so you don't have to type them each time you
-              sign. It is off by default, and a stored passphrase is NOT secure: it is kept in sigmon.cfg as base64 
-              text, which anyone who can read that file can turn back into your passphrase. SIGMON explains this
-              and asks y/n before turning it on. Turning it off erases every stored passphrase.
-            - PATCH: A passphrase is stored the next time you type it, and is only ever used for its own key.
-              Settings and the Keys screen show in yellow which keys have one stored.
-            - PATCH: Signing can now run from a script. Once every key it needs has a stored passphrase, -sign and 
-              -signfile ask nothing.
+            - PATCH: Signing can now run automated from a script. Once every key it needs has a stored passphrase,
+              the -sign and -signfile options will ask for no input.
             - PATCH: Fixed: signing failed after you switched to another key set, or deleted a key and made a new
               one of the same type, without restarting SIGMON.
 
