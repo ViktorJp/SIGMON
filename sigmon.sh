@@ -16,6 +16,10 @@
 #   sh signing/sigmon.sh -snippet <project>             : print the code SIGMON adds to a script (key block and update check)
 #   sh signing/sigmon.sh -projects                      : list the projects
 #   sh signing/sigmon.sh -fingerprint                   : show the public keys and their fingerprints
+#   Meant for your PC. On a router (/jffs and nvram) it warns at every start, and at a terminal asks y/n before going on.
+#   With a stored passphrase for every key they need (Settings, 5), -sign and -signfile ask nothing: a warning that would ask
+#   stops them with exit 1, and during a method switch -sign signs a bridge release (the menu makes the switch).
+#   A copy of SIGMON changed after it was signed asks y/n before the menu, -sign, -signfile and -putkey, and refuses in a script.
 #
 # Key types: ecdsa = ECDSA P-256 + SHA-256, ecdsa384 = P-384 + SHA-384, ecdsa521 = P-521 + SHA-512 (deterministic, RFC 6979);
 #   rsapss = RSA-PSS 4096 + SHA-256, salt length 32; mldsa44/65/87 = ML-DSA (FIPS 204); slhsha2128s ... slhshake256f = SLH-DSA
@@ -25,12 +29,16 @@
 #   Copies with OpenSSL 3.5 or later require it; older ones check the ECDSA/RSA block, and can't check a post-quantum one alone.
 #
 # Files:
-#   ~/.sigmon/sigmon.cfg                                : settings: key folder, key name, openssl command (SIGMON_HOME moves it)
+#   ~/.sigmon/sigmon.cfg                                : settings: key folder, key name, openssl command (SIGMON_HOME moves it), and
+#                                                         your passphrases, only if you turn that on (base64 text: not secure)
 #   ~/.sigmon/projects/<name>.cfg                       : one per project: folders, files, method (and a switch under way, or
 #                                                         the old key kept after one), key block, check command
 #   ~/.sigmon/backups/<file>.<date>                     : a script as it was before SIGMON wrote a key or code into it
 #   ~/.sigmon/keychange-<method>                        : a key change between its switch and the last project's release
 #   ~/.sigmon/history.log                               : every file signed: date, project, file, version, key type, fingerprint
+#   ~/.sigmon/keyscan.cache                             : the Keys screen's check of each release copy, reused until it changes
+#   ~/.sigmon/update.check                              : the last check for a new SIGMON on GitHub: when, and the version found
+#   ~/.sigmon/backups/sigmon.sh.<date>                  : the copy of SIGMON that an update replaced
 #   <key folder>/<key name>.key, .pub                   : the ECDSA key pair (private key AES-256 encrypted with your passphrase)
 #   <key folder>/<key name>-rsa.key, -rsa.pub           : the RSA-PSS key pair
 #   <key folder>/<key name>-p384.key, -p521.key         : the ECDSA P-384 and P-521 key pairs (each with its .pub)
@@ -39,11 +47,18 @@
 #   <key folder>/retired/                               : keys that were replaced, cancelled or deleted (retired)
 # ============================================================================================================================
 
-toolversion="1.4.2"
+toolversion="1.4.9"
 sigmonhome="${SIGMON_HOME:-$HOME/.sigmon}"
 cfgfile="$sigmonhome/sigmon.cfg"
 projdir="$sigmonhome/projects"
 historyfile="$sigmonhome/history.log"  # one line per signed file: date|project|file|version|key type|fingerprint
+sa_warn="WARNING: this copy of SIGMON fails its own signature check, so it may have been changed after it was signed."
+keyscanfile="$sigmonhome/keyscan.cache"  # the Keys screen's results per release copy, by content; void once SIGMON, the keys or openssl change
+updateurl="https://raw.githubusercontent.com/ViktorJp/SIGMON/refs/heads/main"  # where version.txt and releasenotes.txt are published
+updatescripturl="https://github.com/ViktorJp/SIGMON/releases/latest/download/sigmon.sh"  # the latest release's sigmon.sh, which Update SIGMON (u) installs
+updatestamp="$sigmonhome/update.check"  # the last update check: when (epoch seconds), and the version GitHub listed then
+updatehours=24  # hours between the main menu's own update checks
+routerjffs="/jffs"  # a folder Asuswrt routers have; with nvram on PATH too, SIGMON is running on a router and warns at every start
 classiclist="ecdsa rsapss ecdsa384 ecdsa521"  # ECDSA/RSA key types, for the main signature block (every openssl checks them)
 pqlist="mldsa44 mldsa65 mldsa87 slhsha2128s slhsha2128f slhsha2192s slhsha2192f slhsha2256s slhsha2256f slhshake128s slhshake128f slhshake192s slhshake192f slhshake256s slhshake256f"  # post-quantum key types (OpenSSL 3.5+)
 methodlist="$classiclist $pqlist"  # every key type; a new one adds its name to a list above and a branch in each m* function
@@ -58,6 +73,9 @@ nl='
 keydir=""
 keyname="sigmon-release"
 opensslbin="openssl"
+autoupdatecheck=1  # 1: the main menu checks GitHub for a new SIGMON once a day (Settings, 4)
+storepass=0  # 1: passphrases you type are kept in sigmon.cfg as base64 text, which is not secure (Settings, 5)
+storedpass=""  # the passphrases kept, space separated: <public key fingerprint>:<base64 of the passphrase>
 
 CRed="\033[1;31m"
 CGreen="\033[1;32m"
@@ -66,6 +84,8 @@ CWhite="\033[1;37m"
 CDkGray="\033[1;90m"
 InvGreen="\033[1;42m"
 InvRed="\033[1;41m"
+InvYellow="\033[1;43m"
+InvDkGray="\033[1;100m"
 CClear="\033[0m"
 
 typesonly="SIGMON signs shell scripts (.sh) and their web pages (.asp, .htm, .html) only"  # the refusal for any other file
@@ -76,6 +96,12 @@ sigproj=""  # the project being signed, for the signing history (empty for a sin
 interactive=0  # 1 when typing at a terminal: screens are cleared, results wait for Enter, errors stay 3 s; off for piped input
 [ -t 0 ] && [ -t 1 ] && interactive=1
 [ -n "$SIGMON_INTERACTIVE" ] && interactive="$SIGMON_INTERACTIVE"
+cliuse=0  # 1 for -sign and -signfile, which ask nothing when every passphrase they need is stored (unattended)
+autocheck=0  # 1 lets the main menu check for a new SIGMON: at a terminal only, so scripts never reach GitHub (SIGMON_AUTOCHECK overrides)
+[ -t 0 ] && [ -t 1 ] && autocheck=1
+[ -n "$SIGMON_AUTOCHECK" ] && autocheck="$SIGMON_AUTOCHECK"
+selfpath="$0"  # this script's full path, the file an update replaces (no subshell: it is worked out at every start)
+case "$selfpath" in /*|[A-Za-z]:*) ;; *) selfpath="$PWD/${selfpath#./}" ;; esac
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # cleanup removes the scratch folder on exit and restores terminal echo
@@ -504,15 +530,22 @@ loadcfg() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# savecfg writes the settings
+# savecfg [pass] writes the settings; without pass, the stored passphrases are kept as the file has them now (another open SIGMON may have erased them)
 
 savecfg() {
+  [ "$1" = "pass" ] || passreload
   mkdir -p "$sigmonhome" || return 1
-  {
-    echo "keydir=\"$keydir\""
-    echo "keyname=\"$keyname\""
-    echo "opensslbin=\"$opensslbin\""
-  } > "$cfgfile"
+  (
+    umask 077
+    {
+      echo "keydir=\"$keydir\""
+      echo "keyname=\"$keyname\""
+      echo "opensslbin=\"$opensslbin\""
+      echo "autoupdatecheck=\"$autoupdatecheck\""
+      echo "storepass=\"$storepass\""
+      [ -n "$storedpass" ] && echo "storedpass=\"$storedpass\""
+    } > "$cfgfile"
+  )
   chmod 600 "$cfgfile" 2>/dev/null
   keycachereset
   loadcfg
@@ -610,13 +643,36 @@ askyn() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# normpath $1 prints a typed path in this shell's form: ~ expanded, C:\... converted with cygpath when present
+# normpath $1 prints a typed path in this shell's form: ~ expanded, C:\... converted by cygpath, else wslpath, else to C:/... when C:/ is a folder
 
 normpath() {
-  local p="$1"
+  local p="$1" q
   case "$p" in "~") p="$HOME" ;; "~/"*) p="$HOME/${p#??}" ;; esac
-  case "$p" in [A-Za-z]:*) which cygpath >/dev/null 2>&1 && p="$(cygpath -u "$p")" ;; esac
+  case "$p" in
+    [A-Za-z]:*)
+      if q="$(cygpath -u "$p" 2>/dev/null)" && [ -n "$q" ]; then p="$q"
+      elif q="$(wslpath -u "$p" 2>/dev/null)" && [ -n "$q" ]; then p="$q"
+      else
+        q="$(printf '%s' "$p" | tr '\\' '/')"
+        [ -d "${q%%/*}/" ] && p="$q"
+      fi ;;
+  esac
   printf '%s' "$p"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# winpathfail $1=typed C:\ path normpath couldn't convert says why, and how to type it in this shell
+
+winpathfail() {
+  say fail "This shell has no cygpath or wslpath to convert $1, and ${1%%:*}:/ isn't a folder it can see."
+  say "" "Type the path in this shell's own form instead: /c/Users/... in Git Bash or MSYS2, /cygdrive/c/... in Cygwin, /mnt/c/... in WSL."
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# cmdpath $1=command prints where it is: which, else the shell's command -v (MSYS2 and Cygwin install no which by default)
+
+cmdpath() {
+  which "$1" 2>/dev/null || command -v "$1" 2>/dev/null
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -666,32 +722,164 @@ pubfingerprint() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# readsecret $1=variable $2=prompt reads a passphrase without echo
+# readsecret $1=variable $2=prompt reads a passphrase without echo; fails at the end of input (nobody there to type)
 
 readsecret() {
-  local v
+  local v rc
   printf "%s" "$2"
   stty -echo 2>/dev/null
   IFS= read -r v
+  rc=$?
   stty echo 2>/dev/null
   echo ""
   eval "$1=\$v"
+  [ "$rc" -eq 0 ] || [ -n "$v" ]
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# unlockkey $1=method asks for that private key's passphrase once per run and checks it opens the key
+# passreload reads the passphrase setting and the stored passphrases from sigmon.cfg again, in case another open SIGMON changed them
+
+passreload() {
+  local l
+  storepass=0; storedpass=""
+  [ -f "$cfgfile" ] || return 0
+  while IFS= read -r l; do
+    case "$l" in
+      'storepass="1"') storepass=1 ;;
+      'storedpass="'*'"') l="${l#*=?}"; storedpass="${l%?}" ;;
+    esac
+  done < "$cfgfile"
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# passfind $1=public key fingerprint sets pb to the base64 text stored for that key; fails when there is none
+
+passfind() {
+  pb=""
+  [ -n "$1" ] || return 1
+  case " $storedpass" in *" $1:"*) ;; *) return 1 ;; esac
+  pb=" $storedpass"; pb="${pb#*" $1:"}"; pb="${pb%% *}"
+  [ -n "$pb" ]
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# passdrop $1=public key fingerprint takes that key's passphrase out of the list in memory (savecfg pass writes it)
+
+passdrop() {
+  local e out=""
+  for e in $storedpass; do case "$e" in "$1:"*) ;; *) out="${out:+$out }$e" ;; esac; done
+  storedpass="$out"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# passkeep $1=public key fingerprint $2=passphrase $3=key type stores a passphrase that opened its key, when storing is on, and reads it back
+
+passkeep() {
+  local b
+  passreload
+  [ "$storepass" = "1" ] && [ -n "$1" ] && [ -n "$2" ] || return 0
+  mnames "$3"
+  b="$(printf '%s' "$2" | ossl base64 -A 2>/dev/null | tr -d '\r\n')"
+  case "$b" in *[!A-Za-z0-9+/=]*) b="" ;; esac
+  if [ -n "$b" ] && [ "$(printf '%s\n' "$b" | ossl base64 -d -A 2>/dev/null)" = "$2" ]; then
+    passdrop "$1"
+    storedpass="$storedpass $1:$b"; storedpass="${storedpass# }"
+    savecfg pass
+    passreload
+    if passfind "$1" && [ "$pb" = "$b" ]; then
+      say warn "Your $ms passphrase is now stored in sigmon.cfg as base64 text: not secure."
+      return 0
+    fi
+  fi
+  say warn "Your $ms passphrase could not be stored in sigmon.cfg; SIGMON asks for it again next time."
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# passforget $1=public key fingerprint erases the passphrase stored for a key that no longer signs
+
+passforget() {
+  passreload
+  passfind "$1" || return 0
+  passdrop "$1"
+  savecfg pass
+  passreload
+  if passfind "$1"; then say warn "Its stored passphrase could not be erased from $cfgfile; take it out by hand."
+  else say info "Its stored passphrase was erased from $cfgfile. You need it if you ever bring that key back."; fi
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# passnames sets pn to the names of the keys that have a stored passphrase, and pc to how many are stored
+
+passnames() {
+  local m e n=0
+  pn=""; pc=0
+  for e in $storedpass; do pc=$((pc + 1)); done
+  [ "$pc" -gt 0 ] || return 0
+  for m in $methodlist; do
+    mkeypaths "$m"; mnames "$m"
+    if [ -f "$mp" ]; then mkeyinfo "$m"; passfind "$mfp" && { n=$((n + 1)); pn="${pn:+$pn, }$ms"; }; fi
+    if [ -f "$mnp" ]; then passfind "$(pubfingerprint "$mnp")" && { n=$((n + 1)); pn="${pn:+$pn, }$ms (new key)"; }; fi
+  done
+  [ "$n" -lt "$pc" ] && pn="${pn:+$pn, }$((pc - n)) for keys outside this key set"
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# unattended $@=key types succeeds for -sign and -signfile when each of those keys has a stored passphrase: such a run asks nothing
+
+unattended() {
+  local m
+  [ "$cliuse" = "1" ] || return 1
+  passreload
+  [ "$storepass" = "1" ] || return 1
+  for m in "$@"; do
+    [ -n "$m" ] || continue
+    mkeyinfo "$m"; passfind "$mfp" || return 1
+  done
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# signpassreset forgets the passphrases typed (or read from sigmon.cfg) in this run, so the next signing gets each key's own again
+
+signpassreset() {
+  local m
+  for m in $methodlist; do unset "signpass_$m"; done
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# unlockkey $1=method gets that private key's passphrase once per run, the stored one or else typed, and checks it opens the key
 
 unlockkey() {
   local m="$1" tries=0 p have
   eval "have=\${signpass_$m:-}"
   [ -n "$have" ] && return 0
-  mkeypaths "$m"
-  hl "Your $(mshort "$m") private key is encrypted. Type its passphrase to sign (it is never shown or stored)."
+  mkeyinfo "$m"; mnames "$m"
+  passreload
+  if [ "$storepass" = "1" ] && passfind "$mfp"; then
+    p="$(printf '%s\n' "$pb" | ossl base64 -d -A 2>/dev/null)"
+    if [ -n "$p" ] && printf '%s\n' "$p" | ossl pkey -in "$mk" -passin stdin -noout >/dev/null 2>&1; then
+      eval "signpass_$m=\$p"
+      say ok "$ms key: opened with the passphrase stored in sigmon.cfg (not secure; Tools, Settings, 5 turns storing off)"
+      return 0
+    fi
+    say warn "The passphrase stored for your $ms key does not open it. Type the right one; it replaces the stored one."
+  fi
+  if [ "$storepass" = "1" ]; then
+    hl "Your $ms private key is encrypted. Type its passphrase to sign. Storing passphrases is on (Tools, Settings, 5), so once it"
+    hl "opens the key it is saved in $cfgfile as base64 text, which is not secure."
+  else
+    hl "Your $ms private key is encrypted. Type its passphrase to sign (it is never shown or stored)."
+  fi
   blank
   while [ "$tries" -lt 3 ]; do
-    readsecret p "  Passphrase for $mk: "
+    readsecret p "  Passphrase for $mk: " || { say fail "No passphrase was typed, and none that opens your $ms key is stored (Tools, Settings, 5)."; return 1; }
     if printf '%s\n' "$p" | ossl pkey -in "$mk" -passin stdin -noout >/dev/null 2>&1; then
       eval "signpass_$m=\$p"
+      passkeep "$mfp" "$p" "$m"
       return 0
     fi
     say fail "That passphrase does not open the key."
@@ -720,13 +908,16 @@ ftype() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# fileversion $1=file prints its version: version=/Version= for a script, a vN.N in a comment on a page's first lines
+# fileversion $1=file prints its version: version=/Version= (else toolversion=) for a script, a vN.N in a comment on a page's first lines
 
 fileversion() {
+  local v
   if { ftype "$1"; [ "$ft" = "html" ]; }; then
     head -n 5 "$1" | sed -n 's/^<!--.*[[:space:]]v\([0-9][0-9.]*\)[^0-9.].*-->.*$/\1/p' | head -n 1
   else
-    sed -n "s/^[Vv]ersion=[\"']\{0,1\}\([^\"' #]*\).*/\1/p" "$1" | head -n 1
+    v="$(sed -n "s/^[Vv]ersion=[\"']\{0,1\}\([^\"' #]*\).*/\1/p" "$1" | head -n 1)"
+    [ -n "$v" ] || v="$(sed -n "s/^toolversion=[\"']\{0,1\}\([^\"' #]*\).*/\1/p" "$1" | head -n 1)"
+    [ -z "$v" ] || printf '%s\n' "$v"
   fi
 }
 
@@ -748,7 +939,7 @@ syntaxcmd() {
   case "$l" in
     '#!'*bash*) echo "bash -n"; return 0 ;;
   esac
-  if which dash >/dev/null 2>&1; then echo "dash -n"; else echo "sh -n"; fi
+  if cmdpath dash >/dev/null; then echo "dash -n"; else echo "sh -n"; fi
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -996,13 +1187,19 @@ keypairsin() {
 
 genkeypair() {
   local m="$1" k="$2" p="$3" p1 p2
-  hl "The private key is stored encrypted with a passphrase you choose now. You type it each time you sign."
+  passreload
+  if [ "$storepass" = "1" ]; then
+    hl "The private key is stored encrypted with a passphrase you choose now. Storing passphrases is on (Tools, Settings, 5), so SIGMON"
+    hl "also saves it in $cfgfile as base64 text, which is not secure. Keep it somewhere safe as well."
+  else
+    hl "The private key is stored encrypted with a passphrase you choose now. You type it each time you sign."
+  fi
   hl "It can't be recovered: without it, or without the key file, you can never sign with this key again."
   blank
   while true; do
-    readsecret p1 "  New passphrase (12+ characters recommended): "
+    readsecret p1 "  New passphrase (12+ characters recommended): " || { say fail "No passphrase was typed. No key was made."; return 1; }
     if [ "${#p1}" -lt 8 ]; then say fail "Use at least 8 characters."; continue; fi
-    readsecret p2 "  Type it again: "
+    readsecret p2 "  Type it again: " || { say fail "No passphrase was typed. No key was made."; return 1; }
     [ "$p1" = "$p2" ] && break
     say fail "The two entries differ."
   done
@@ -1017,6 +1214,7 @@ genkeypair() {
     say fail "openssl could not write the public key."; return 1
   fi
   rewrapkey "$k" "$p1" "$p" || say warn "The private key could not be re-protected with $(commas "$keyiter") iterations; it keeps openssl's default (2,048)."
+  passkeep "$(pubfingerprint "$p")" "$p1" "$m"
   keycachereset
   return 0
 }
@@ -1077,8 +1275,8 @@ offerrewrap() {
     eval "rewrapasked_$m=1"
     mkeypaths "$m"; keykdf "$mk"
     [ "$kdf" = "pbkdf2" ] && [ "${kdfiter:-0}" -gt 0 ] && [ "$kdfiter" -lt "$keyiter" ] || continue
-    if [ "$interactive" != "1" ]; then
-      say info "Your $(mshort "$m") key file is protected with $(commas "$kdfiter") PBKDF2 iterations; signing at a terminal offers to raise that to $(commas "$keyiter")."
+    if [ "$interactive" != "1" ] || unattended "$m"; then
+      say info "Your $(mshort "$m") key file is protected with $(commas "$kdfiter") PBKDF2 iterations; signing from the menu offers to raise that to $(commas "$keyiter")."
       continue
     fi
     hl "Your $(mshort "$m") private key file is protected with $(commas "$kdfiter") PBKDF2 iterations, openssl's default. With $(commas "$keyiter"),"
@@ -1267,25 +1465,28 @@ askscheme() {
 # ===== Projects =====
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# projectnames prints the project names, one per line
+# projlistset sets projlist to the project names, one per line, and projn to their number, starting no program
 
-projectnames() {
-  local f
+projlistset() {
+  local f n
+  projlist=""; projn=0
   for f in "$projdir"/*.cfg; do
-    [ -f "$f" ] && basename "$f" .cfg
+    [ -f "$f" ] || continue
+    n="${f##*/}"; projlist="$projlist${projlist:+$nl}${n%.cfg}"; projn=$((projn + 1))
   done
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# findproject $1=name prints the project's stored name, matched without regard to case
+# findproject $1=name sets fp to the project's stored name: an exact match, else one without regard to case
 
 findproject() {
-  local n want
-  want="$(printf '%s' "$1" | tr 'A-Z' 'a-z')"
-  for n in $(projectnames); do
-    [ "$(printf '%s' "$n" | tr 'A-Z' 'a-z')" = "$want" ] && { echo "$n"; return 0; }
-  done
-  return 1
+  local n
+  fp=""
+  projlistset
+  for n in $projlist; do [ "$n" = "$1" ] && { fp="$n"; return 0; }; done
+  [ -n "$projlist" ] || return 1
+  fp="$(printf '%s\n' "$projlist" | SIGMON_W="$1" awk 'tolower($0) == tolower(ENVIRON["SIGMON_W"]) { print; exit }')"
+  [ -n "$fp" ]
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -1293,7 +1494,8 @@ findproject() {
 
 loadproject() {
   local n
-  n="$(findproject "$1")" || { say fail "No project named $1. Start one with New project (n) on the main menu."; return 1; }
+  findproject "$1" || { say fail "No project named $1. Start one with New project (n) on the main menu."; return 1; }
+  n="$fp"
   p_name=""; p_sourcedir=""; p_files=""; p_releasedir=""; p_keyblock=""; p_checkcmd=""; p_method=""; p_nextmethod=""; p_checkcode=""
   p_oldmethod=""; p_oldsince=""
   . "$projdir/$n.cfg"
@@ -1498,9 +1700,10 @@ projfacts() {
   [ -n "$p_nextmethod" ] && { schparts "$p_nextmethod"; mkeyinfo "${sc:-$sq}"; t2="$mpt"; }
   kx="$(cat "$work/pkx.pem")"
   SIGMON_K1="$t1" SIGMON_K2="$t2" SIGMON_KX="$kx" awk -v BINMODE=3 -v map="$map" -v hints="$methodhints" -v q="'" "$scanawk"'
-    function reset() { cr = 0; ver = ""; signed = ""; keys = ""; pk = 0; sig = 0; for (h in hm) seen[h] = 0; scanreset() }
+    function reset() { cr = 0; ver = ""; tver = ""; signed = ""; keys = ""; pk = 0; sig = 0; for (h in hm) seen[h] = 0; scanreset() }
     function emit(   s, h) {
       scandone()
+      if (ver == "") ver = tver
       s = ""; for (h in hm) if (seen[h]) s = s (s == "" ? "" : ",") h
       gsub(/[|]/, "/", signed); gsub(/[|]/, "/", ver)
       printf "%s|%d|%s|%d|%s|%s|%d|%d|%d|%s|%d|%d|%d|%d\n", lab[fi], cr, ver, chk, s, signed, (keys != ""), (k1 != "" && index(keys, k1) > 0), (k2 != "" && index(keys, k2) > 0), blocks, loose, fn1, rpk, rso
@@ -1519,6 +1722,7 @@ projfacts() {
         if (html) {
           if (FNR <= 5 && l ~ /^<!--.*-->/) { s = l; while (match(s, /[ \t]v[0-9][0-9.]*/)) { ver = substr(s, RSTART + 2, RLENGTH - 2); s = substr(s, RSTART + RLENGTH) } }
         } else if (l ~ /^[Vv]ersion=/) { v = substr(l, 9); sub("^[\"" q "]", "", v); sub("[\"" q " #].*", "", v); ver = v }
+        else if (tver == "" && l ~ /^toolversion=/) { v = substr(l, 13); sub("^[\"" q "]", "", v); sub("[\"" q " #].*", "", v); tver = v }
       }
       for (h in hm) if (!seen[h]) { split(hm[h], ha, "|"); for (j = 1; j <= hn[h]; j++) if (index(l, ha[j])) seen[h] = 1 }
       if (l ~ /^#Signed: /) signed = substr(l, 10)
@@ -1692,6 +1896,8 @@ flowstate() {
     elif [ -z "$p_nextmethod" ]; then fsset 6 done "$v checks $pms"
     elif schsup "$sup" "$p_nextmethod"; then fsset 6 done "$v checks $pms and $pns"
     else fsset 6 warn "$v can't check $pns signatures yet" "step 6 replaces it with SIGMON's version"; fi
+  elif [ "$kb_fn" = "sigmonkeys" ] && grep -q '^selfcheckcode() {$' "$p_sourcedir/$kb_file" 2> /dev/null; then
+    fsset 6 done "built in: SIGMON checks each update of itself with the key in $kb_name"
   elif [ -z "$kb_name" ]; then
     if [ "$p_keyblock" = "-" ]; then fsset 6 skip "not used without a key block"; else fsset 6 wait "after step 5: it reads the key block"; fi
   elif [ "$p_checkcode" = "skip" ]; then fsset 6 opt "none, by your choice: updates are installed without a check" "step 6 adds it"
@@ -1742,23 +1948,22 @@ flowshow() {
 # projectcounts sets cl_block, cl_stop and cl_warn for the loaded project, worked out once per screen (stcreset starts a new screen)
 
 projectcounts() {
-  local key v
-  key="stc_$(printf '%s' "$p_name" | tr -c 'A-Za-z0-9_' '_')"
-  eval "v=\${$key:-}"
-  if [ -n "$v" ]; then cl_block="${v%%|*}"; v="${v#*|}"; cl_stop="${v%%|*}"; cl_warn="${v#*|}"; return 0; fi
+  local v
+  case "$stcache$nl" in
+    *"$nl$p_name|"*)
+      v="${stcache#*"$nl$p_name|"}"; v="${v%%"$nl"*}"
+      cl_block="${v%%|*}"; v="${v#*|}"; cl_stop="${v%%|*}"; cl_warn="${v#*|}"; return 0 ;;
+  esac
   flowstate
   cl_block="$fs_block"; cl_stop="$fs_stop"; cl_warn="$fs_warn"
-  eval "$key=\"\$cl_block|\$cl_stop|\$cl_warn\""
-  stckeys="$stckeys $key"
+  stcache="$stcache$nl$p_name|$cl_block|$cl_stop|$cl_warn"
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # stcreset forgets the project states worked out for the last screen
 
 stcreset() {
-  local k
-  for k in $stckeys; do unset "$k"; done
-  stckeys=""
+  stcache=""
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -1839,7 +2044,8 @@ projectblock() {
 
 listprojects() {
   local n i=0
-  for n in $(projectnames); do
+  projlistset
+  for n in $projlist; do
     i=$((i + 1))
     loadproject "$n" >/dev/null || continue
     if [ "$1" = "1" ]; then projectblock "$i"; else projectblock ""; fi
@@ -1853,12 +2059,11 @@ listprojects() {
 
 pickproject() {
   local names cnt sel
-  names="$(projectnames)"
+  projlistset; names="$projlist"; cnt="$projn"
   if [ -z "$names" ]; then say fail "No projects yet. Start one with New project (n) on the main menu."; return 1; fi
   echo ""
   stcreset
   listprojects 1
-  cnt="$(echo "$names" | grep -c .)"
   blank
   printf "  %s (1-%d, Enter=cancel): " "${1:-Project}" "$cnt"
   read -r sel
@@ -1886,6 +2091,7 @@ askfolder() {
   [ -z "$v" ] && v="$2"
   [ -n "$v" ] || return 1
   v="$(normpath "$v")"
+  case "$v" in [A-Za-z]:*'\'*) winpathfail "$v" >&2; return 1 ;; esac
   safetext "$v" || { safewhy "$?" "folder name"; return 1; }
   case "$v" in /*|[A-Za-z]:/*) ;; *) say fail "Type a full path (starting with / , ~ or a drive letter such as C:\\), not $v." >&2; return 1 ;; esac
   if [ "$3" = "1" ]; then
@@ -2058,7 +2264,8 @@ putkeysproject() {
 
 putkeysall() {
   local n
-  for n in $(projectnames); do
+  projlistset
+  for n in $projlist; do
     loadproject "$n" >/dev/null || continue
     [ -z "$1" ] || projuses "$1" || continue
     printf "  ${CWhite}%s${CClear}\n" "$p_name"
@@ -2226,7 +2433,7 @@ fstep2() {
   read -r n || return 2
   if [ -z "$n" ]; then [ -n "$p_name" ] || return 2; n="$p_name"; fi
   checkname "$n" || { say fail "Use letters, digits, dot, dash and underscore only."; return 1; }
-  if findproject "$n" >/dev/null && [ "$(findproject "$n")" != "$p_name" ]; then say fail "A project named $(findproject "$n") already exists."; return 1; fi
+  if findproject "$n" && [ "$fp" != "$p_name" ]; then say fail "A project named $fp already exists."; return 1; fi
   echo ""
   hl "The source folder holds your working copies: the files you edit. Signing never changes them (signed copies go to the"
   hl "release folder). SIGMON writes into them only in steps 5 and 6, when you say yes, and tells you the exact lines."
@@ -2387,6 +2594,7 @@ fstep6() {
   hl "the openssl already on your users' systems. Skip it if your script doesn't update itself, or if you write your own."
   echo ""
   case "$fs_tag6" in skip|wait) say info "Not used: $fs_text6."; return 0 ;; esac
+  if [ "$kb_chk" = "0" ] && [ "$fs_tag6" = "done" ]; then say ok "$fs_text6: nothing to add."; return 0; fi
   if [ "$kb_chk" != "0" ]; then
     if [ "$fs_tag6" = "done" ]; then say ok "$fs_text6."; callexample; return 0; fi
     say warn "$fs_text6."
@@ -2951,6 +3159,12 @@ askswitch() {
     hl "SIGMON asks each time whether that release is the switch to $tms. Until you say yes, it signs another bridge release."
     return 0
   fi
+  projsignkeys
+  if unattended "$ps_c" "$ps_q"; then
+    hl "A switch to $tms is under way. This is signed as another bridge release, with $fms: -sign with stored passphrases"
+    hl "asks nothing, so it never makes the switch. To make it, sign the release from the menu."
+    return 0
+  fi
   hl "A switch to $tms is under way, and the last release already carries the $tms key(s). Sign this release as"
   hl "another bridge release (n: signed with $fms, as before), or make it the switch (y: the first release signed with"
   hl "$tms)? Switch only once your users have had time to install a bridge release: copies still on a release from"
@@ -3008,6 +3222,19 @@ signproject() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
+# signanyway $1 $2=key types $3=where in the menu asks whether to sign despite the warnings above; a run that asks nothing stops instead
+
+signanyway() {
+  if unattended "$1" "$2"; then
+    echo ""
+    say fail "Stopped at the warning above: your users' copies could refuse this file. Nothing was written."
+    say info "The command line with stored passphrases asks nothing. To sign it anyway, use the menu ($3), which asks."
+    return 1
+  fi
+  askyn "  Sign anyway?"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
 # signrun $@=files signs the loaded project's files with its current keys (called by signproject)
 
 signrun() {
@@ -3033,7 +3260,7 @@ signrun() {
     else say fail "check command failed (exit $rc): ${out:-no output}"; psbad=1; fi
   fi
   if [ "$psbad" -eq 1 ]; then echo ""; say fail "Fix the items above, then sign again. Nothing was written."; return 1; fi
-  if [ "$pswarn" -eq 1 ] && ! askyn "  Sign anyway?"; then return 1; fi
+  if [ "$pswarn" -eq 1 ]; then signanyway "$ps_c" "$ps_q" "open $p_name" || return 1; fi
   echo ""
   if [ -n "$ps_c" ]; then unlockkey "$ps_c" || { say fail "Key not unlocked. Nothing was written."; return 1; }; fi
   if [ -n "$ps_q" ]; then [ -n "$ps_c" ] && echo ""; unlockkey "$ps_q" || { say fail "Key not unlocked. Nothing was written."; return 1; }; fi
@@ -3054,11 +3281,13 @@ signrun() {
 signsingle() {
   local f d out rc m="$3"
   f="$(normpath "$1")"
+  case "$f" in [A-Za-z]:*'\'*) winpathfail "$f"; return 1 ;; esac
   [ -f "$f" ] || { say fail "$f not found."; return 1; }
   ftype "$f"; [ "$ft" = "none" ] && { say fail "$(basename "$f"): $typesonly. Nothing was written."; return 1; }
   f="$(cd "$(dirname "$f")" && pwd)/$(basename "$f")"
   d="$2"; [ -n "$d" ] || d="$(dirname "$f")/release"
   d="$(normpath "$d")"
+  case "$d" in [A-Za-z]:*'\'*) winpathfail "$d"; return 1 ;; esac
   mkdir -p "$d" 2>/dev/null || { say fail "Can't create $d."; return 1; }
   d="$(cd "$d" && pwd)"
   [ "$d" = "$(dirname "$f")" ] && { say fail "Pick an output folder other than the file's own, so the working copy stays unsigned."; return 1; }
@@ -3073,7 +3302,7 @@ signsingle() {
   psbad=0; pswarn=0
   presignfile "$f" "$(basename "$f")" "$out" "" "$sc" "$sq"
   if [ "$psbad" -eq 1 ]; then echo ""; say fail "Fix the items above, then sign again. Nothing was written."; return 1; fi
-  if [ "$pswarn" -eq 1 ] && ! askyn "  Sign anyway?"; then return 1; fi
+  if [ "$pswarn" -eq 1 ]; then signanyway "$sc" "$sq" "Tools, 2" || return 1; fi
   echo ""
   if [ -n "$sc" ]; then unlockkey "$sc" || { say fail "Key not unlocked. Nothing was written."; return 1; }; fi
   if [ -n "$sq" ]; then [ -n "$sc" ] && echo ""; unlockkey "$sq" || { say fail "Key not unlocked. Nothing was written."; return 1; }; fi
@@ -3098,6 +3327,7 @@ vsignfile() {
   read -r f
   [ -n "$f" ] || return 1
   f="$(normpath "$f")"
+  case "$f" in [A-Za-z]:*'\'*) winpathfail "$f"; return 1 ;; esac
   [ -f "$f" ] || { say fail "$f not found."; return 1; }
   keys="$(schemeswithkeys)"
   case "$keys" in
@@ -3133,6 +3363,7 @@ vverify() {
   everykey "$keys"
   for f in "$@"; do
     f="$(normpath "$f")"
+    case "$f" in [A-Za-z]:*'\'*) winpathfail "$f"; worst=1; continue ;; esac
     if [ ! -f "$f" ]; then say fail "$f not found."; worst=1; continue; fi
     ftype "$f"; t="$ft"
     if [ "$t" = "none" ]; then say fail "$f: $typesonly"; worst=1; continue; fi
@@ -3323,6 +3554,7 @@ choosekeydir() {
   names="$(keypairsin "$d")"
   cnt="$(printf '%s' "$names" | grep -c .)"
   keydir="$d"
+  signpassreset
   if [ "$cnt" -eq 0 ]; then
     keyname="sigmon-release"
     savecfg
@@ -3394,7 +3626,8 @@ vgenerate() {
   echo ""
   hl "Next: back the key up (Keys, Back up keys) and write the fingerprint down."
   echo ""
-  [ -n "$(projectnames)" ] && askyn "  Write the public key into the key block of every project using $(mshort "$m") now?" && putkeysall "$m"
+  projlistset
+  [ -n "$projlist" ] && askyn "  Write the public key into the key block of every project using $(mshort "$m") now?" && putkeysall "$m"
   return 0
 }
 
@@ -3431,6 +3664,8 @@ vbackup() {
   heading "Back up keys"
   hl "Copies your key files to another folder, such as a USB stick. The private keys stay encrypted with your passphrase."
   hl "Losing them means you can't sign with them again; a new key makes users' update checks start over."
+  passreload
+  [ -n "$storedpass" ] && hl "The passphrases SIGMON stores are in sigmon.cfg, so this backup doesn't hold them. Keep them somewhere safe yourself."
   echo ""
   printf "    ${CGreen}(1)${CClear} Everything: private and public keys, and any new key waiting to take over (a full backup)\n"
   printf "    ${CGreen}(2)${CClear} Public keys only: safe to share, for example to publish or to give a checking tool\n"
@@ -3479,7 +3714,8 @@ keysetfiles() {
 keyroles() {
   local n r
   kr=""
-  for n in $(projectnames); do
+  projlistset
+  for n in $projlist; do
     loadproject "$n" >/dev/null 2>&1 || continue
     r=""
     schparts "$p_method"
@@ -3505,22 +3741,32 @@ keyhistory() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# keysignote $1=fingerprint $2=date $3=what keeps the newest signing seen for that key in lsk_<start of its fingerprint>
+# lskname $1=fingerprint sets lk to the variable holding that key's newest signing (lsk_ and its first 16 hex digits); fails for anything else
 
-keysignote() {
-  local k o
-  [ -n "$1" ] && [ -n "$2" ] || return 0
-  k="lsk_$(printf '%.16s' "$1" | tr -c 'A-Za-z0-9' '_')"
-  eval "o=\${$k:-}"
-  if [ -z "$o" ] || [ "$(expr "x$2" \> "x${o%%|*}")" = "1" ]; then eval "$k=\"\$2|\$3\""; fi
-  case " $lskeys " in *" $k "*) ;; *) lskeys="$lskeys $k" ;; esac
+lskname() {
+  local h="${1%"${1#????????????????}"}"
+  lk=""
+  case "$h" in ''|*[!0-9A-Fa-f]*) return 1 ;; esac
+  lk="lsk_$h"
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# keysigscan finds each key's newest signing: the signing history, and each project's release copies checked with every key
+# keysignote $1=fingerprint $2=date $3=what keeps the newest signing seen for that key in lsk_<start of its fingerprint>
+
+keysignote() {
+  local o
+  [ -n "$1" ] && [ -n "$2" ] || return 0
+  lskname "$1" || return 0
+  eval "o=\${$lk:-}"
+  if [ -z "$o" ] || [ "x$2" \> "x${o%%|*}" ]; then eval "$lk=\"\$2|\$3\""; fi
+  case " $lskeys " in *" $lk "*) ;; *) lskeys="$lskeys $lk" ;; esac
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# keysigscan sets each key's newest signing (lsk_<fingerprint>: date|what) from the history and from every release copy checked with every key; a copy checked before is read from keyscanfile
 
 keysigscan() {
-  local k d n f v t sl kt fp ks
+  local k d n f v t sl kt fp ks pth hdr="" old="" new="" key rest crc size cname
   for k in $lskeys; do unset "$k"; done
   lskeys=""
   if [ -f "$historyfile" ]; then
@@ -3530,20 +3776,61 @@ keysigscan() {
   ks="$work/everykey.pem"
   everykey "$ks"
   [ -s "$ks" ] || return 0
-  for n in $(projectnames); do
+  : > "$work/kscan.list"
+  set -- "$ks"
+  projlistset
+  for n in $projlist; do
     loadproject "$n" >/dev/null 2>&1 || continue
     [ -n "$p_releasedir" ] || continue
     for f in $p_files; do
       [ -f "$p_releasedir/$f" ] || continue
-      ftype "$f"; t="$ft"; [ "$t" = "none" ] && continue
-      sl="$(signedline "$p_releasedir/$f")"; [ -n "$sl" ] || continue
-      d="${sl%% UTC*}"; v=""
-      case "$sl" in *"(v"*) v="${sl##*(v}"; v="${v%)}" ;; esac
-      verifyfile "$p_releasedir/$f" "$t" "$ks" >/dev/null 2>&1
-      [ "$vcl" = "0" ] && keysignote "$vfp" "$d" "$n, $f${v:+ v$v}"
-      [ "$vpq" = "0" ] && keysignote "$vpqfp" "$d" "$n, $f${v:+ v$v}"
+      ftype "$f"; [ "$ft" = "none" ] && continue
+      printf '%s|%s|%s\n' "$n" "$ft" "$p_releasedir/$f" >> "$work/kscan.list"
+      set -- "$@" "$p_releasedir/$f"
     done
   done
+  [ "$#" -gt 1 ] || return 0
+  cksum "$@" > "$work/kscan.ck" 2>/dev/null
+  exec 3< "$work/kscan.ck"
+  if read -r crc size cname <&3 && [ "$cname" = "$ks" ]; then
+    hdr="keyscan 1 $toolversion $crc $size $opensslbin"
+    if [ -f "$keyscanfile" ]; then
+      { IFS= read -r k; if [ "$k" = "$hdr" ]; then while IFS= read -r k; do old="$old$nl$k"; done; fi; } < "$keyscanfile"
+    fi
+  fi
+  while IFS='|' read -r n t pth <&4; do
+    key=""
+    if [ -n "$hdr" ]; then
+      if read -r crc size cname <&3 && [ "$cname" = "$pth" ]; then key="$crc.$size.$t"; else hdr=""; fi
+    fi
+    rest=""
+    [ -n "$key" ] && case "$old$nl" in *"$nl$key|"*) rest="${old#*"$nl$key|"}"; rest="${rest%%"$nl"*}" ;; esac
+    if [ -n "$rest" ]; then
+      sl="${rest%%|*}"; rest="${rest#*|}"; vcl="${rest%%|*}"; rest="${rest#*|}"
+      vfp="${rest%%|*}"; rest="${rest#*|}"; vpq="${rest%%|*}"; vpqfp="${rest#*|}"
+      case "$vcl$vpq|$vfp$vpqfp" in [012][012]\|*[!0-9a-f]*|[!012]*|?[!012]*) rest="" ;; esac
+    fi
+    if [ -z "$rest" ]; then
+      sl="$(signedline "$pth")"; vcl=2; vfp=""; vpq=2; vpqfp=""
+      [ -n "$sl" ] && verifyfile "$pth" "$t" "$ks" < /dev/null > /dev/null 2>&1
+    fi
+    if [ -n "$key" ]; then
+      case "$sl" in
+        *"|"*) ;;
+        *) case "$new$nl" in *"$nl$key|"*) ;; *) new="$new$nl$key|$sl|$vcl|$vfp|$vpq|$vpqfp" ;; esac ;;
+      esac
+    fi
+    [ -n "$sl" ] || continue
+    f="${pth##*/}"; d="${sl%% UTC*}"; v=""
+    case "$sl" in *"(v"*) v="${sl##*(v}"; v="${v%)}" ;; esac
+    [ "$vcl" = "0" ] && keysignote "$vfp" "$d" "$n, $f${v:+ v$v}"
+    [ "$vpq" = "0" ] && keysignote "$vpqfp" "$d" "$n, $f${v:+ v$v}"
+  done 4< "$work/kscan.list"
+  exec 3<&-
+  if [ -n "$hdr" ] && [ "$new" != "$old" ]; then
+    { printf '%s\n' "$hdr"; [ -n "$new" ] && printf '%s\n' "${new#"$nl"}"; } > "$keyscanfile.$$" 2>/dev/null &&
+      mv -f "$keyscanfile.$$" "$keyscanfile" 2>/dev/null || rm -f "$keyscanfile.$$" 2>/dev/null
+  fi
   return 0
 }
 
@@ -3566,8 +3853,8 @@ keyrow() {
     scrypt) printf "        ${CDkGray}protection  ${CClear} %s\n" "passphrase, scrypt" ;;
     other) printf "        ${CDkGray}protection  ${CClear} %s\n" "passphrase" ;;
   esac
-  k="lsk_$(printf '%.16s' "$mfp" | tr -c 'A-Za-z0-9' '_')"
-  eval "v=\${$k:-}"
+  passfind "$mfp" && printf "        ${CDkGray}passphrase  ${CClear} ${CYellow}%s${CClear}\n" "STORED, NOT SECURE: base64 text in sigmon.cfg (Tools, Settings, 5 erases it)"
+  v=""; lskname "$mfp" && eval "v=\${$lk:-}"
   if [ -n "$v" ]; then printf "        ${CDkGray}last signed ${CClear} %s UTC, %s\n" "${v%%|*}" "${v#*|}"
   else printf "        ${CDkGray}last signed ${CClear} ${CDkGray}no signed release found${CClear}\n"; fi
   keyroles "$m"
@@ -3582,13 +3869,13 @@ keyrow() {
 vkeys() {
   local sel m i list n
   while true; do
-    keycachereset
     list="$(methodswithkeys)"
     cls
     heading "Keys"
     hl "Key folder: $keydir"
     hl "Key files named $keyname.* (one key pair per type serves all of your projects; Rename changes the name, Move the folder)."
     keysigscan
+    passreload
     echo ""
     i=0
     for m in $list; do i=$((i + 1)); keyrow "$i" "$m"; echo ""; done
@@ -3611,6 +3898,7 @@ vkeys() {
       [Ee]) return 0 ;;
       *) say fail "Choose a, r, m, b, d, f, c, or e to go back." ;;
     esac
+    keycachereset
   done
 }
 
@@ -3775,6 +4063,8 @@ vdelkey() {
     { [ -f "$mk" ] || [ -f "$mp" ]; } && { say fail "Could not delete the files."; return 1; }
     say ok "The $ms key was deleted for good."
   fi
+  passforget "$mfp"
+  signpassreset
   keycachereset
   return 0
 }
@@ -3835,6 +4125,11 @@ vhelp() {
     hl "it; check the signed copy in the release folder. A copy checking itself catches damage and edits, but someone who"
     hl "changes the script on purpose can take the check out too, so checking updates before installing them matters most."
     echo ""
+    printf "  ${CWhite}%s${CClear}\n" "Updating SIGMON"
+    hl "Update SIGMON (u) on the main menu checks GitHub for a new version, shows what's new, and installs it only when it was"
+    hl "signed with the release key in this copy, as sigmon.sh, using the same check SIGMON adds to your scripts. The copy it"
+    hl "replaces goes to ~/.sigmon/backups. The main menu also checks once a day by itself (Tools, Settings, 4 turns that off)."
+    echo ""
     printf "  ${CGreen}(p)${CClear} Make a practice project: a small .sh script and page to try every step on   ${CGreen}(e)${CClear} Back\n"
     blank
     printf "  Select: "
@@ -3851,11 +4146,8 @@ vhelp() {
 # practicefiles $1=folder writes the practice script hello.sh and its page hello.asp there
 
 practicefiles() {
-  cat > "$1/hello.sh" <<'SIGMONPRACTICE'
-#!/bin/sh
-# HELLO - a practice script made by SIGMON, to try the release steps on (run: sh hello.sh, or sh hello.sh selfcheck)
-version="1.0"
-
+  printf '#!/bin/sh\n%s\n%s\n\n' "# HELLO - a practice script made by SIGMON, to try the release steps on (run: sh hello.sh, or sh hello.sh selfcheck)" 'version="1.0"' > "$1/hello.sh"
+  cat >> "$1/hello.sh" <<'SIGMONPRACTICE'
 # ----------------------------------------------------------------------------------------------------------------------------
 # greet prints a greeting
 
@@ -3909,7 +4201,7 @@ vpractice() {
   d="$(askfolder "Folder for the practice files (new or empty)" "" 0)" || return 1
   { [ -e "$d/hello.sh" ] || [ -e "$d/hello.asp" ]; } && { say fail "$d already holds hello.sh or hello.asp. Pick another folder."; return 1; }
   n="PRACTICE"
-  while findproject "$n" >/dev/null 2>&1; do i=$((i + 1)); n="PRACTICE$i"; done
+  while findproject "$n"; do i=$((i + 1)); n="PRACTICE$i"; done
   practicefiles "$d" || { say fail "Could not write the practice files to $d."; return 1; }
   m="$(schemeswithkeys | cut -d' ' -f1)"
   newproject
@@ -3951,7 +4243,8 @@ kcscan() {
   mkwork
   : > "$work/kc2"; : > "$work/kc3"; : > "$work/kc5"
   kc_names=""; kc_todo2=""; kc_todo3=""; kc_todo5=""; kc_none=""
-  for n in $(projectnames); do
+  projlistset
+  for n in $projlist; do
     loadproject "$n" >/dev/null || continue
     projuses "$m" || continue
     projfacts
@@ -3993,7 +4286,7 @@ kcpick() {
 # vlostkey $1=method $2=record file replaces a lost key at once: users of the old key have to reinstall by hand once
 
 vlostkey() {
-  local m="$1" mark="$2" s stamp old
+  local m="$1" mark="$2" s stamp old ofp
   mnames "$m"
   heading "Replace a lost $ms key"
   hl "Without the private key or its passphrase nothing can be signed with it any more, so the change can't go through a"
@@ -4003,11 +4296,12 @@ vlostkey() {
   hl "If you still have the key but think it was stolen, don't use this: change it in the two releases, without waiting."
   blank
   askyn "  Replace the lost $ms key with a new one now?" || return 0
-  mkeyinfo "$m"; old="$mfps"; s="$(msuffix "$m")"; stamp="$(date +%Y%m%d-%H%M%S)"
+  mkeyinfo "$m"; old="$mfps"; ofp="$mfp"; s="$(msuffix "$m")"; stamp="$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$keydir/retired" || { say fail "Can't create $keydir/retired."; return 1; }
   [ -f "$mk" ] && mv "$mk" "$keydir/retired/$keyname$s-lost-$stamp.key"
   [ -f "$mp" ] && mv "$mp" "$keydir/retired/$keyname$s-lost-$stamp.pub"
   echo ""
+  passforget "$ofp"
   genkeypair "$m" "$mk" "$mp" || return 1
   keycachereset
   eval "signpass_$m="
@@ -4026,7 +4320,7 @@ vlostkey() {
 # vkeychange guides a key change through its five steps, showing each project's part and what to do next
 
 vkeychange() {
-  local m keys sel stage mark kind when old s stamp nx d1 r2 r3 r4
+  local m keys sel stage mark kind when old ofp s stamp nx d1 r2 r3 r4
   needcfg || return 1
   keys="$(methodswithkeys)"
   [ -n "$keys" ] || { say fail "You have no key yet. Your first project makes one (n on the main menu)."; return 1; }
@@ -4132,7 +4426,7 @@ vkeychange() {
           say info "release signed with the new key. Do step 3 first, unless nobody uses those releases."
         fi
         askyn "  Switch to the new key now?" || continue
-        old="$mfps"; s="$(msuffix "$m")"; stamp="$(date +%Y%m%d-%H%M%S)"
+        old="$mfps"; ofp="$mfp"; s="$(msuffix "$m")"; stamp="$(date +%Y%m%d-%H%M%S)"
         mkdir -p "$keydir/retired" || { say fail "Can't create $keydir/retired."; pausekey; continue; }
         if mv "$mk" "$keydir/retired/$keyname$s-$stamp.key" && mv "$mp" "$keydir/retired/$keyname$s-$stamp.pub" &&
            mv "$mnk" "$mk" && mv "$mnp" "$mp"; then
@@ -4142,6 +4436,7 @@ vkeychange() {
           mkeyinfo "$m"
           say ok "Switched. Your $ms signing key's fingerprint is now $mfp"
           say info "The old key is in $keydir/retired. Back up the new key (Keys, Back up keys)."
+          passforget "$ofp"
           putkeysall "$m"
         else
           say fail "The switch failed partway; check $keydir by hand."
@@ -4149,11 +4444,12 @@ vkeychange() {
         pausekey ;;
       ship:[Cc])
         askyn "  Cancel the change? The new key moves to the retired folder and comes out of your key blocks." || continue
-        s="$(msuffix "$m")"; stamp="$(date +%Y%m%d-%H%M%S)"
+        s="$(msuffix "$m")"; stamp="$(date +%Y%m%d-%H%M%S)"; ofp="$(pubfingerprint "$mnp")"
         mkdir -p "$keydir/retired" && mv "$mnk" "$keydir/retired/$keyname$s-cancelled-$stamp.key" && mv "$mnp" "$keydir/retired/$keyname$s-cancelled-$stamp.pub" ||
           { say fail "Couldn't move the new key; check $keydir by hand."; pausekey; continue; }
         keycachereset
         say ok "Change cancelled; you keep signing with your current key."
+        passforget "$ofp"
         putkeysall "$m"
         pausekey ;;
       *:[Ee]) return 0 ;;
@@ -4163,12 +4459,62 @@ vkeychange() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# vsettings shows and changes the key folder, key name and openssl command
+# vstorepass turns storing passphrases on, after a clear warning and y/n, or off, which erases every stored one
+
+vstorepass() {
+  passreload
+  if [ "$storepass" = "1" ]; then
+    passnames
+    if [ "$pc" -gt 0 ]; then
+      hl "This erases the $pc stored passphrase(s) ($pn). From then on you type them each time you sign."
+      hl "SIGMON can't show or recover them, and a key can't sign without its passphrase, so make sure you know them first."
+      blank
+      askyn "  Stop storing passphrases, and erase them now?" || { echo ""; say info "Nothing changed: passphrases are still stored."; return 1; }
+      echo ""
+    fi
+    storepass=0; storedpass=""
+    savecfg pass
+    signpassreset
+    passreload
+    if [ "$storepass" = "1" ] || [ -n "$storedpass" ]; then say fail "$cfgfile could not be changed: take the storepass and storedpass lines out by hand."; return 1; fi
+    say ok "Off. No passphrase is stored any more; SIGMON asks for each one when you sign."
+    [ "$pc" -gt 0 ] && say info "Copies of sigmon.cfg made while it held them (backups, synced folders) still do: destroy those."
+    return 0
+  fi
+  heading "Store your passphrases"
+  echo ""
+  printf "  ${InvRed} WARNING ${CClear} ${CRed}%s${CClear}\n" "A STORED PASSPHRASE IS NOT SECURE. YOU DO THIS AT YOUR OWN RISK."
+  echo ""
+  hl "SIGMON would keep each passphrase you type in its settings file, $cfgfile,"
+  hl "as base64 text. Base64 is not encryption: anyone who can read that file can turn it back into your passphrase in a second."
+  echo ""
+  hl "  - It does not protect you from malicious actors. Anyone, or any program or malware, that can read your files on this PC gets"
+  hl "    your passphrase, and so does anyone who obtains a copy of the file: a stolen PC or disk, a backup, or a synced folder."
+  hl "  - With your key files as well, they can sign files as you, and copies of your scripts accept those as genuine updates."
+  hl "  - Signing stops asking: anyone or any program using your account on this PC can sign with SIGMON without typing anything."
+  echo ""
+  hl "If you go on, the next time you sign with a key, or make a new one, the passphrase you type is stored for that key and used"
+  hl "from then on. Keep your passphrases somewhere safe as well: SIGMON can't show them, and Back up keys doesn't copy them."
+  hl "Choose this item again at any time to turn it off, which erases them."
+  blank
+  askyn "  Store passphrases anyway, knowing they are not secure?" || { echo ""; say info "Nothing changed: no passphrase is stored."; return 1; }
+  echo ""
+  storepass=1
+  savecfg pass
+  signpassreset
+  passreload
+  if [ "$storepass" != "1" ]; then say fail "The setting could not be saved in $cfgfile. No passphrase is stored."; return 1; fi
+  say warn "On. The next passphrase you type for a key is stored in sigmon.cfg as base64 text, not secure."
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# vsettings shows and changes the key folder, key name, openssl command, the daily update check and storing passphrases
 
 vsettings() {
   local sel v m have
   while true; do
     have=""
+    passreload
     for m in $methodlist; do mhaskey "$m" && have="${have:+$have, }$(basename "$mk")"; done
     cls
     heading "Settings"
@@ -4177,8 +4523,14 @@ vsettings() {
     printf "    ${CGreen}(1)${CClear} Key folder      : %s\n" "${keydir:-not set}"
     printf "    ${CGreen}(2)${CClear} Key set in use  : %s (%s)\n" "$keyname" "${have:-no keys yet}"
     printf "    ${CGreen}(3)${CClear} openssl command : %s (%s)\n" "$opensslbin" "$("$opensslbin" version 2>/dev/null | tr -d '\r' | cut -d' ' -f1-2)"
+    if [ "$autoupdatecheck" = "1" ]; then printf "    ${CGreen}(4)${CClear} Update check    : once a day, when the main menu opens\n"
+    else printf "    ${CGreen}(4)${CClear} Update check    : off (Update SIGMON, u on the main menu, checks when you choose it)\n"; fi
+    if [ "$storepass" = "1" ]; then
+      passnames
+      printf "    ${CGreen}(5)${CClear} Passphrases     : ${CYellow}%s${CClear}\n" "STORED, NOT SECURE: ${pn:-none yet, the next one you type for a key is saved}"
+    else printf "    ${CGreen}(5)${CClear} Passphrases     : typed each time you sign (not stored)\n"; fi
     echo ""
-    printf "  Select (1-3, e=Back): "
+    printf "  Select (1-5, e=Back): "
     read -r sel || return 0
     case "$sel" in [Ee]) ;; *) echo "" ;; esac
     case "$sel" in
@@ -4193,8 +4545,19 @@ vsettings() {
          blank
          printf "  openssl command: "; read -r v
          if [ -n "$v" ] && safetext "$v" && "$v" version >/dev/null 2>&1; then opensslbin="$v"; savecfg; else say fail "That command doesn't run openssl."; fi ;;
+      4) if [ "$autoupdatecheck" = "1" ]; then
+           autoupdatecheck=0; savecfg
+           say ok "SIGMON no longer checks GitHub by itself. Update SIGMON (u) on the main menu still checks when you choose it."
+         else
+           autoupdatecheck=1; savecfg
+           say ok "SIGMON checks GitHub for a new version once a day, when the main menu opens."
+         fi
+         pausekey ;;
+      5) if [ "$storepass" != "1" ]; then cls; fi
+         vstorepass
+         pausekey ;;
       [Ee]) return 0 ;;
-      *) say fail "Choose 1, 2 or 3, or e to go back." ;;
+      *) say fail "Choose 1, 2, 3, 4 or 5, or e to go back." ;;
     esac
   done
 }
@@ -4219,7 +4582,408 @@ setkeyset() {
   n="$(printf '%s\n' $names | sed -n "${sel}p")"
   [ -n "$n" ] || { say fail "There is no key set number $sel."; return 1; }
   keyname="$n"; savecfg
+  signpassreset
   say ok "SIGMON now uses the keys named $n."
+}
+
+# ===== Updates: SIGMON checks GitHub for a new version of itself, and installs one only when this copy's release key signed it =====
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# sigmonkeys prints the release public key(s) a new SIGMON must be signed with; signing SIGMON as a project keeps the lines between the two SIGMONKEYS lines current
+
+sigmonkeys() {
+  cat <<'SIGMONKEYS'
+-----BEGIN PUBLIC KEY-----
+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
+lr/jNY/SUSHy4RbDA6I3yzq0OQowOA==
+-----END PUBLIC KEY-----
+SIGMONKEYS
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# validver $1=text succeeds for a dotted version number such as 1.4.2, the only form SIGMON takes from GitHub
+
+validver() {
+  case "$1" in ''|.*|*.|*..*|*[!0-9.]*) return 1 ;; esac
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# updatestate reads the last update check: upchecked (when, 0 for never) and upknown (the version GitHub listed then, or empty)
+
+updatestate() {
+  upchecked=0; upknown=""
+  [ -f "$updatestamp" ] && read -r upchecked upknown < "$updatestamp" 2>/dev/null
+  case "$upchecked" in ''|*[!0-9]*) upchecked=0 ;; esac
+  validver "$upknown" || upknown=""
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# stampwrite $1=version GitHub listed (empty when the check failed) records an update check made now
+
+stampwrite() {
+  mkdir -p "$sigmonhome" 2>/dev/null
+  printf '%s %s\n' "$(date +%s)" "${1:--}" > "$updatestamp" 2>/dev/null
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# fetchversion downloads version.txt: 0 sets upver to the version GitHub lists, 1 sets uperr to why it couldn't
+
+fetchversion() {
+  local v
+  upver=""; uperr=""
+  mkwork
+  rm -f "$work/version.txt"
+  cmdpath curl >/dev/null || { uperr="curl is not installed"; return 1; }
+  curl -fsS --connect-timeout 5 --max-time 15 "$updateurl/version.txt" -o "$work/version.txt" 2>/dev/null || { uperr="version.txt could not be downloaded from GitHub"; return 1; }
+  v="$(head -n 1 "$work/version.txt" | tr -d ' \r\t')"
+  validver "$v" || { uperr="GitHub's version.txt does not hold a version number"; return 1; }
+  upver="$v"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# dailyupdatecheck checks GitHub when the main menu opens at a terminal, the setting is on and the last check is updatehours old
+
+dailyupdatecheck() {
+  local now
+  [ "$autocheck" = "1" ] && [ "$autoupdatecheck" = "1" ] || return 0
+  updatestate
+  now="$(date +%s)"
+  [ "$upchecked" -le "$now" ] && [ $((now - upchecked)) -lt $((updatehours * 3600)) ] && return 0
+  printf "  Checking GitHub for a new SIGMON (once a day)...\n"
+  if fetchversion; then stampwrite "$upver"; else stampwrite "$upknown"; fi
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# updatebanner prints the main menu's banner when the last check found a newer SIGMON; 1 when there is none
+
+updatebanner() {
+  updatestate
+  [ -n "$upknown" ] && [ "$(vercmp "$upknown" "$toolversion")" = "1" ] || return 1
+  printf "${InvYellow} ${InvDkGray}${CWhite} %-103s${CClear}\n" "Update available: SIGMON v$toolversion -> v$upknown   Press (u) to see what's new and install it."
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# selfauth checks this copy against its own key block once a run, and again once the file changes: sa_rc (0 verified, 1 not valid, 2 not checked, 3 not signed, 4 no key), sa_signed, sa_file, sa_project, sa_why, sa_keys, sa_time
+
+selfauth() {
+  local fp seen=""
+  mkwork
+  if [ -n "$sa_rc" ] && [ -f "$work/selfauth.stamp" ] && [ ! "$selfpath" -nt "$work/selfauth.stamp" ]; then return 0; fi
+  : > "$work/selfauth.stamp"
+  sa_time="$(date +%H:%M)"
+  selfverify "$selfpath" > /dev/null 2>&1; sa_rc=$?
+  sa_signed="$relsigsigned"; sa_file="$relsigfile"; sa_project="$relsigproject"; sa_why="$relsigerr"; sa_keys=""
+  for fp in $relsigfp $relsigpqfp; do
+    case " $seen " in *" $fp "*) continue ;; esac
+    seen="$seen $fp"
+    sa_keys="${sa_keys:+$sa_keys + }$(selfkeyname "$fp")"
+  done
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# selfkeyname $1=fingerprint prints a key of this copy's key block as its type and short fingerprint, with "(your key)" when it is one of yours
+
+selfkeyname() {
+  local m h l t=""
+  h="${1%"${1#????????????????}"}"
+  for m in $methodlist; do
+    mkeyinfo "$m"
+    [ -n "$mfp" ] && [ "$mfp" = "$1" ] && { mnames "$m"; printf '%s %s... (your key)' "$ms" "$h"; return 0; }
+  done
+  while IFS= read -r l; do case "$l" in *" $h...") t="${l% *}"; break ;; esac; done <<EOF
+$(selfkeys)
+EOF
+  printf '%s %s...' "${t:-key}" "$h"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# selfbanner prints a red banner above the main menu's title while this copy fails its own signature check
+
+selfbanner() {
+  [ "$sa_rc" = "1" ] || return 1
+  printf "${InvRed} ${CClear}${CRed} %s${CClear}\n" "$sa_warn"
+  printf "${InvRed} ${CClear}${CRed} %s${CClear}\n" "Download the release from GitHub before you sign anything, so you know it's a genuine copy. The reason is under the title."
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# tailfit $1=text $2=width prints the text, or "..." and its end when it is longer than the width
+
+tailfit() {
+  if [ "${#1}" -le "$2" ]; then printf '%s' "$1"; else printf '...%s' "$(printf '%s' "$1" | awk -v n="$(($2 - 3))" '{ print substr($0, length($0) - n + 1) }')"; fi
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# selfgate stops a copy that fails its own signature check: at a terminal it asks y/n, in a script it refuses; 1 = stop
+
+selfgate() {
+  selfauth
+  if [ "$sa_rc" != "1" ]; then
+    [ -n "$keydir" ] || { sa_rc=""; keycachereset; }
+    return 0
+  fi
+  {
+    echo ""
+    printf "${InvRed} ${CClear}${CRed} %s${CClear}\n" "$sa_warn"
+    hl "Copy: $selfpath"
+    hl "Why:  $sa_why"
+    hl "Download the release from GitHub before you type a passphrase into it, so you know you're working with a genuine copy:"
+    hl "${updatescripturl%/download/*}"
+    echo ""
+  } >&2
+  if [ "$interactive" != "1" ]; then
+    say fail "Refused: SIGMON isn't running at a terminal, so it can't ask whether to use this copy anyway." >&2
+    return 1
+  fi
+  askyn "  Use this copy anyway?" && return 0
+  hl "Stopped. Nothing was signed or changed."
+  return 1
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# selfauthlines prints the main menu's lines on this copy, from column 27 like the key fingerprints: its check, then its Signed line and the keys that signed it (or why not)
+
+selfauthlines() {
+  local w wp p a="                        " n rel=""
+  case "$sa_rc" in
+    0) wp="[verified]"; w="${CGreen}$wp${CClear}" ;;
+    1) wp="[NOT VALID]"; w="${InvRed}${CWhite}$wp${CClear}" ;;
+    2) wp="[not checked]"; w="${CYellow}$wp${CClear}" ;;
+    3) wp="[not signed]"; w="${CYellow}$wp${CClear}" ;;
+    *) wp="[no release key]"; w="${CDkGray}$wp${CClear}" ;;
+  esac
+  p="$(tailfit "$selfpath" $((110 - ${#wp})))"
+  printf "${InvGreen} ${CClear} %-24s%b  %s\n" "SIGMON Authenticity:" "$w" "$p"
+  case "$sa_rc" in
+    0) printf "${InvGreen} ${CClear} %sSigned: %s%s\n" "$a" "$sa_signed" "${sa_file:+, as $sa_file}${sa_project:+ (project $sa_project)}"
+       printf "${InvGreen} ${CClear} %sKey:    %s, checked %s\n" "$a" "${sa_keys:-?}" "$sa_time" ;;
+    1) printf "${InvGreen} ${CClear} %s${CRed}Why:    %.100s${CClear}\n" "$a" "$sa_why"
+       printf "${InvGreen} ${CClear} %sDownload a genuine copy: %s\n" "$a" "${updatescripturl%/download/*}" ;;
+    2) printf "${InvGreen} ${CClear} %s${CYellow}Why:    %.100s${CClear}\n" "$a" "$sa_why" ;;
+    3) projlistset
+       for n in $projlist; do
+         loadproject "$n" > /dev/null 2>&1 || continue
+         [ "$p_sourcedir/${selfpath##*/}" = "$selfpath" ] && [ -n "$p_releasedir" ] && [ -f "$p_releasedir/${selfpath##*/}" ] && { rel="$p_releasedir/${selfpath##*/}"; break; }
+       done
+       if [ -n "$rel" ]; then printf "${InvGreen} ${CClear} %sA working copy: run the signed one, %s\n" "$a" "$(tailfit "$rel" 76)"
+       else printf "${InvGreen} ${CClear} %sA working copy, with no signature: run a signed release of SIGMON to see it checked here.\n" "$a"; fi ;;
+    *) printf "${InvGreen} ${CClear} %s${CDkGray}This copy holds no release key, so it can't check itself (SIGMON's own releases hold one).${CClear}\n" "$a" ;;
+  esac
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# selfkeys prints this copy's release keys, one "<type> <fingerprint start>..." per line; nothing when it holds none
+
+selfkeys() {
+  local n i t fp
+  mkwork
+  rm -rf "$work/sk"; mkdir -p "$work/sk"
+  n="$(sigmonkeys | tr -d '\r' | splitkeys "$work/sk")"
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    i=$((i + 1))
+    if t="$(mofkey "$work/sk/k$i")"; then mnames "$t"; else ms="unknown key type"; fi
+    fp="$(ossl pkey -pubin -in "$work/sk/k$i" -outform DER 2>/dev/null | ossl dgst -sha256 2>/dev/null | tr -d '\r' | sed 's/.*= *//')"
+    printf '%s %.16s...\n' "$ms" "$fp"
+  done
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# selfcheckcode prints the update check SIGMON adds to scripts (its check and verify parts), reading this copy's keys from sigmonkeys
+
+selfcheckcode() {
+  codetemplate | awk '/^@@PART / { p = $2; next } p == "check" || p == "verify" { gsub(/@KEYFN@/, "sigmonkeys"); print }'
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# selfverify $1=file checks a downloaded SIGMON the way scripts check their updates: signed with this copy's key(s), as sigmon.sh
+
+selfverify() {
+  local o code
+  code="$(selfcheckcode)"
+  case "$code" in *"releasesigverify()"*) ;; *) relsigerr="SIGMON's check code could not be read in this shell"; return 2 ;; esac
+  eval "$code"
+  o="$(cmdpath "$opensslbin")"
+  relsigopensslpaths="${o:-$opensslbin}"
+  releasesigverify "$1" sh "" sigmon.sh
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# shownotes prints GitHub's release notes for every version newer than this one (control characters taken out, 60 lines at most)
+
+shownotes() {
+  local f="$work/releasenotes.txt"
+  rm -f "$f"
+  if ! curl -fsS --connect-timeout 5 --max-time 20 "$updateurl/releasenotes.txt" -o "$f" 2>/dev/null; then
+    hl "The release notes could not be downloaded; GitHub shows them with the release."
+    return 0
+  fi
+  tr -d '\000-\010\013-\037\177' < "$f" | cut -c1-160 | awk -v cur="$toolversion" '
+    function newer(a, b,   x, y, n1, n2, n, i, p, r) {
+      n1 = split(a, x, "."); n2 = split(b, y, "."); n = (n1 > n2) ? n1 : n2
+      for (i = 1; i <= n; i++) { p = x[i] + 0; r = y[i] + 0; if (p != r) return p > r }
+      return 0
+    }
+    /^v[0-9]/ { v = $1; sub(/^v/, "", v); show = newer(v, cur); if (show && shown) print "" }
+    show && $0 != "" { if (shown < 60) print "    " $0; else more = 1; shown++ }
+    END { if (!shown) print "    No notes are listed for the new version yet."; else if (more) print "    ..." }'
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# installupdate downloads the latest release, checks its version, signature and syntax, backs this copy up, puts the new one in place and starts it
+
+installupdate() {
+  local new="$work/sigmon.new" v rc pqnote=""
+  rm -f "$new"
+  hl "Downloading SIGMON v$upver from GitHub..."
+  if ! curl -fsSL --connect-timeout 10 --max-time 120 "$updatescripturl" -o "$new" 2>/dev/null || [ ! -s "$new" ]; then
+    say fail "The download failed. v$toolversion is unchanged; check your connection and try again."
+    return 1
+  fi
+  v="$(sed -n 's/^toolversion="\([^"]*\)".*/\1/p' "$new" | head -n 1)"
+  if [ -z "$v" ]; then
+    say fail "The download isn't a SIGMON script (it has no version line), so it was refused. v$toolversion is unchanged."
+    return 1
+  fi
+  if [ "$v" != "$upver" ]; then
+    say fail "GitHub's latest release is v$v, but version.txt says v$upver: the release may not be published yet. v$toolversion is unchanged."
+    return 1
+  fi
+  selfverify "$new"; rc=$?
+  if [ "$rc" -ne 0 ]; then
+    case "$rc" in
+      3) say fail "The download is not signed, so it was refused. v$toolversion is unchanged." ;;
+      2) say fail "The download can't be checked here ($relsigerr), so it was refused. v$toolversion is unchanged." ;;
+      *) say fail "The download was refused: $relsigerr. v$toolversion is unchanged." ;;
+    esac
+    return 1
+  fi
+  [ "$relsigpq" = "1" ] && pqnote="$(printf ' and %s key %.16s...' "$relsigpqkind" "$relsigpqfp")"
+  say ok "$(printf 'Signed with your release key %.16s...%s, %s' "$relsigfp" "$pqnote" "${relsigsigned:-at an unknown time}")"
+  if ! sh -n "$new" 2>/dev/null; then
+    say fail "The download has a syntax error, so it was refused. v$toolversion is unchanged."
+    return 1
+  fi
+  backupsrc "$selfpath" || return 1
+  if ! cp "$new" "$selfpath.new" 2>/dev/null || ! chmod 755 "$selfpath.new" 2>/dev/null || ! mv -f "$selfpath.new" "$selfpath" 2>/dev/null; then
+    rm -f "$selfpath.new"
+    say fail "SIGMON could not replace $selfpath. v$toolversion is unchanged."
+    return 1
+  fi
+  stampwrite "$v"
+  say ok "SIGMON v$v is installed in $selfpath."
+  hl "The copy it replaced (v$toolversion) is in ${bkmsg#the file as it was is in }."
+  if [ "$interactive" = "1" ]; then
+    echo ""
+    printf "  Press Enter to start SIGMON v%s..." "$v"
+    read -r _ || true
+  else
+    hl "Starting SIGMON v$v."
+  fi
+  cleanup
+  exec sh "$selfpath"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# vupdate checks GitHub for a new SIGMON, shows what's new, and installs it once its signature checks out with this copy's key(s)
+
+vupdate() {
+  local c keys
+  heading "Update SIGMON"
+  hl "Checks GitHub for a newer SIGMON and installs it, but only when it was signed with the release key held in this copy."
+  echo ""
+  keys="$(selfkeys)"
+  printf "    Installed       : v%s   %s\n" "$toolversion" "$selfpath"
+  if fetchversion; then
+    stampwrite "$upver"
+    c="$(vercmp "$upver" "$toolversion")"
+    printf "    On GitHub       : v%s\n" "$upver"
+  else
+    c=""
+    printf "    On GitHub       : ${CYellow}unknown${CClear} (%s)\n" "$uperr"
+  fi
+  if [ -n "$keys" ]; then
+    printf '%s\n' "$keys" | awk 'NR == 1 { printf "    Release key     : %s\n", $0; next } { printf "                      %s\n", $0 }'
+  else
+    printf "    Release key     : ${CYellow}none in this copy${CClear} (so it can't check a download)\n"
+  fi
+  if [ "$autoupdatecheck" = "1" ]; then printf "    Automatic check : once a day, when the main menu opens (Tools, Settings, 4 turns it off)\n"
+  else printf "    Automatic check : off (Tools, Settings, 4 turns it on)\n"; fi
+  echo ""
+  case "$c" in
+    "") say fail "Couldn't check for a new SIGMON: $uperr. v$toolversion is unchanged; try again later."; return 0 ;;
+    0) say ok "You have the latest SIGMON (v$toolversion)."; return 0 ;;
+    -1) say info "This copy (v$toolversion) is newer than the one on GitHub (v$upver), so there is nothing to install."; return 0 ;;
+  esac
+  printf "  ${CWhite}%s${CClear}\n" "What's new since v$toolversion"
+  shownotes
+  echo ""
+  if [ -z "$keys" ]; then
+    say fail "This copy of SIGMON holds no release key, so it can't check a download, and SIGMON installs only checked ones."
+    hl "Download v$upver yourself from the release page, ${updatescripturl%/download/*},"
+    hl "and put it in place of $selfpath."
+    return 0
+  fi
+  askyn "  Install SIGMON v$upver now?" || { hl "Nothing was changed."; return 0; }
+  echo ""
+  installupdate
 }
 
 # ===== Menus =====
@@ -4247,7 +5011,8 @@ vtools() {
     printf "    ${CGreen}(1)${CClear} Verify signed files            check signed copies the way your users' copies will\n"
     printf "    ${CGreen}(2)${CClear} Sign a single file             for a file that isn't part of a project\n"
     printf "    ${CGreen}(3)${CClear} Delete a project               SIGMON's settings for it only; its files are kept\n"
-    printf "    ${CGreen}(s)${CClear} Settings                       key folder, key set in use, openssl\n"
+    printf "    ${CGreen}(s)${CClear} Settings                       key folder, key set in use, openssl, update check, storing passphrases\n"
+    blank
     hl "Keys (fingerprints, back up, add, rename, move, delete, change) are under Keys (k) on the main menu."
     blank
     printf "  Select (1-3, s=Settings, e=Back): "
@@ -4273,11 +5038,12 @@ nextstep() {
     { [ -f "$mnk" ] || [ -f "$sigmonhome/keychange-$m" ]; } && kc="$kc, $(mshort "$m")"
   done
   [ -n "$kc" ] && printf "  ${CYellow}Key change under way (%s):${CClear} Keys (k), then Change a key (c), shows where it is and what comes next.\n" "${kc#, }"
-  if [ -z "$(projectnames)" ]; then
+  projlistset
+  if [ -z "$projlist" ]; then
     printf "  ${CYellow}Next:${CClear} start your first project with (n). It walks you through the key, the files and the code, then signs.\n"
     return 0
   fi
-  for n in $(projectnames); do
+  for n in $projlist; do
     i=$((i + 1))
     loadproject "$n" >/dev/null || continue
     projectcounts
@@ -4303,7 +5069,8 @@ newproject() {
 # vmenu is the main menu: the projects, what to do next, and the way into each project's release flow
 
 vmenu() {
-  local sel keystate m names cnt n kn
+  local sel keystate m names cnt n kn upnew
+  dailyupdatecheck
   while true; do
     keystate=""; kn=0
     stcreset
@@ -4317,11 +5084,15 @@ vmenu() {
       [ -f "$mnk" ] && keystate="$keystate ${CYellow}(new key waiting)${CClear}"
     done
     [ -n "$keystate" ] || keystate="${CDkGray}none yet: a project's step 1 makes the key it needs${CClear}"
-    names="$(projectnames)"
-    cnt=0; [ -n "$names" ] && cnt="$(printf '%s\n' "$names" | grep -c .)"
+    projlistset; names="$projlist"; cnt="$projn"
+    selfauth
     cls
+    upnew=0; updatebanner && upnew=1
+    selfbanner
     echo ""
-    printf "${InvGreen} ${CClear} ${CWhite}SIGMON v%s - Release Signing${CClear}   Key folder: %s\n" "$toolversion" "$keydir"
+    printf "${InvGreen} ${CClear} ${CWhite}%-24s${CClear}Key folder: %s\n" "SIGMON v$toolversion" "$(tailfit "$keydir" 100)"
+    selfauthlines
+    printf "${InvGreen} ${CClear}\n"
     printf "${InvGreen} ${CClear} Keys: %b\n" "$keystate"
     printf "${CDkGray}%s${CClear}\n" "---------------------------------------------------------------------------------------------------------"
     heading "Your projects"
@@ -4335,6 +5106,8 @@ vmenu() {
     printf "  ${CGreen}%-7s${CClear} Keys: which project uses each key, their details; add, rename, move, back up, delete or change a key\n" "(k)"
     printf "  ${CGreen}%-7s${CClear} Tools: verify, sign a single file, delete a project, settings\n" "(t)"
     printf "  ${CGreen}%-7s${CClear} Help: the steps, the code SIGMON adds and how your script uses it, and a practice project\n" "(h)"
+    if [ "$upnew" = "1" ]; then printf "  ${CGreen}%-7s${CClear} ${CYellow}Update SIGMON: v%s is available; see what's new and install it${CClear}\n" "(u)" "$upknown"
+    else printf "  ${CGreen}%-7s${CClear} Update SIGMON: check GitHub for a new version, see what's new and install it\n" "(u)"; fi
     printf "  ${CGreen}%-7s${CClear} Exit\n" "(e)"
     blank
     printf "  Select: "
@@ -4344,12 +5117,39 @@ vmenu() {
       [Kk]) vkeys ;;
       [Tt]) vtools ;;
       [Hh]) vhelp ;;
+      [Uu]) cls; vupdate; pausekey ;;
       [Ee]) exit 0 ;;
-      ''|*[!0-9]*) say fail "Choose a project's number, or n, k, t, h or e." ;;
+      ''|*[!0-9]*) say fail "Choose a project's number, or n, k, t, h, u or e." ;;
       *) n="$(printf '%s\n' "$names" | sed -n "${sel}p")"
          if [ -n "$n" ]; then loadproject "$n" && vflow; else say fail "There is no project number $sel."; fi ;;
     esac
   done
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# routercheck warns (on stderr) when SIGMON runs on a router, and at a terminal asks y/n to go on; 1 = stop
+
+routercheck() {
+  local d
+  [ -d "$routerjffs" ] || return 0
+  cmdpath nvram >/dev/null || return 0
+  d="$sigmonhome"; [ -d "$d" ] || d="$(dirname "$d")"
+  d="$(cd -P "$d" 2>/dev/null && pwd -P)"
+  {
+    echo ""
+    say warn "SIGMON is running on a router (this device has $routerjffs and nvram). It is meant to run on your PC, in Git Bash."
+    say "" "Here the private key it signs with is kept on a device that faces the internet, and the files you sign must be on the"
+    say "" "router too. Folders are the router's own (/jffs/..., /tmp/mnt/<drive>/...): C:\\... paths don't exist here."
+    case "$d" in /tmp|/tmp/*)
+      say "" "Its settings folder, $sigmonhome, is in RAM here and is lost at reboot."
+      say "" "To keep the settings, set SIGMON_HOME to a folder on /jffs or a USB drive before starting SIGMON." ;;
+    esac
+    echo ""
+  } >&2
+  [ "$interactive" = "1" ] || return 0
+  askyn "  Use SIGMON on this router anyway?" && return 0
+  hl "Stopped. To sign on your PC instead, copy sigmon.sh there and run it in Git Bash: sh sigmon.sh"
+  return 1
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -4361,10 +5161,13 @@ cliproject() {
   loadproject "$1"
 }
 
+routercheck || exit 1
 loadcfg
 mkwork
 methodhints="$(mhintsall)"
 "$opensslbin" version >/dev/null 2>&1 || { echo "openssl not found ($opensslbin)."; exit 2; }
+case "$1" in ""|-sign|-signfile|-putkey) selfgate || exit 1 ;; esac
+case "$1" in -sign|-signfile) cliuse=1 ;; esac
 
 case "$1" in
   -sign)
@@ -4404,3 +5207,104 @@ case "$1" in
 esac
 
 exit 0
+#Signature: sigmon/1 project=SIGMON file=sigmon.sh version=1.4.9 pq=ML-DSA-87 pqkey=sha256:18a1b9ba7caff5565121beb48df032863c94acce406b3eb79374b04b8ade50de
+#Signed: 2026-12-24 03:31:58 UTC (v1.4.9)
+#-----BEGIN ML-DSA-87 SIGNATURE-----
+#Uk53WrjtAiNb0UPs0vQv0kZ2o0e3NW7ScS62ChXBeiQWDh8NjDm6iQxqJZdnXmfo
+#xpfnbS/kXTe2io0Cnyq97gjL4aHW8IVXVCFcDVn1V9WpJ1PLLQvBSpYZvUVbY/Xn
+#2WLipBQlQm4DFG+MjZiOE0UIWcsDN38tv9JasAoY4SjJT7C/Gu30FXysXHlJS4+m
+#sioxKFrQm7QbZeyqdu0lA5769/WclYYZ1geHPVJdHaw1TedhlvM/fiaceOqC0zVC
+#uVK2lnV9aoZ1O0SQZ0ZoiBsEeKYuduU6M+53pqPsIPLV5l8QljcMUeV0ZXQZNG1H
+#4trHNMqhm0gsuuox6VfrdmNEtdby5m0snLjICD1HtjMPxksfZLOnYzKwW8da5Nc4
+#G5uUL6oInQdrNIQpzYnvH8xhE/QvyDdfttyv5Xt+K43z0bzFAqORGG1SbE0Y2r/2
+#2Ho1rhuu4t9m0yEWQFu2FwjJIcyo0vCMivWkSF8Mr1Iyg8PTrmvP9RQGvDCyS97m
+#p+QaKH+t5bVZAPnrwatCMI9ruFrWDUxwN+SbzgMKdUQDp8d6FlmpBRmGQvKfT8Yn
+#u0ooiSNAzaYfgN/XPBnf7LqjQO4RP1nZkQLHH6evdyeaUTBIgvtZ+zIfefsxBlN0
+#mAiR1+OkfjJg+sgvZNwuvqVP01ExdAESZABque/evM+98w4aUQABe2wU1iJrlyDi
+#H3FM4qo9x0dnbChKvYWKeIl05764vBrU9HbTBsv0KAdrbQpJfebdpMRRj9Vlj8gM
+#PMhDUV0FX+wPoJld4Erjxtas3QDZUKQIcoH3VbE7bbxNt++Y1nQxTBhbfZ0UWWTt
+#4dWTBZaWMtEkPfho+WisCjP65W/PkQ1f7hqJ76rfThTrb9MEwUrw+ge5MMB39W75
+#HqjlgcQzG3SZUVtFNhg/MM3VnqzXihywe9pLJ3+x0lsbPPr9+KfvX8UhqSgruh/e
+#6rElStqJ07jLHnZQRx7AR/pUHtZTyQRFjFVrwfnPE/AFkg+9Tw5ZFWRogdum9AWC
+#t3b2pAiIPlptSmQpNG0zIFQ7nZszTFnAt2iHqmF9MGq0qml1p6p48aEMJsa6ajhc
+#srsUo4fsbGbZ87SB4jWJMKxM5C3AzGzLI7YkU8RNmSRK8c4lGLZL0EIZC51eyjK0
+#08qajH+tSqoW/umRcZY6RG/WIKCzbapEryButUlvbqaFirQZqXDeZ5vD0NbIpQ6k
+#d3wDrLWCWGoUD+aljOjWcFs2kMdbtDdOUX8HfLvYA/U5Y+Mf7YtI3WTa7xpkF1eT
+#4E08YvPJ0u4bE0+5PzNCw1AJTstGWjBcsRymJrpt1Asp2eysxDLYCmycDatzEXam
+#ERe8VaqDLpNJ2zxionGgy6ygOji19yHCj5UWLqi0DTgN5ORPfHZsfk0alo+qHZkh
+#QH1EpXurvW5ZNmohNZaAAEUn3lZxikLfJV0+3WkUdbCgXXLg6C9+ThY/qBrmdk6W
+#vS5EOQM63OED5UOOHdgQdx8zPEWXKigTRqP7+p2+TY8DG65RnBqUYcB6Wchy0kmp
+#iBuIHzqDmgbmlVRngP0T3RScr6jFUNjRjnlYstNPqFmtShxJGis4OS8Dm8bKMHwP
+#fC+ZNwFohK3nS5QPAlXdZs29LjbK8N5Aw0GTrXHgrD+Zrwhoa+9DxyYH/MrRFwda
+#efs9HlyLszEeAtEz3tgOFmueGk4iiImWAOKWdvG8OSVSWGUPswz0I+iUolOzycKD
+#av8WtHllGt64wqOHt3DZ4tnVCpXszgYdo2viCP4Ey1GurYEEnltg8kr6pFxrd+0r
+#gO0GMfoPW62slKMdJCEO7NpJmun43X8pZnXPMZG+IFB7CVQfAPLCwHfoJ0F4M7oh
+#RiXdMzB30CzaYq0QvZ0qKuJPopBb1N9F4LFB0X+H26GIW2FibsQO0MxXXTzZU3Pj
+#a+PMWKGtcWmZqix8q7fe2E2tyQ6ze6jRlqAdImX5+lX9gxnIqyW/bN+6nzIk5OJh
+#jC3IBs6nsSlpRTznYxTBI0mTph6Al5Nqns8sPUo28Z8sdYTIhWJEy4ABO/lwUbHt
+#9ZAIRdLNm+7yLU6+25TrLOWfWkNkbOqLr/gXLUa6J//xBgKu9rP3upYbiyZmkQIX
+#+eQF9SlMhdAGjNfqJes5fft1snyFN/X+AorPmoiJaS7mnMrE2j5UAm6BP6aSwJ1j
+#L1W3gn4y++14Lja/7kc4H7bS/fWSXysS0GVcH40i+P16e8UJLaE1egH/ngeB+FH+
+#3LYK2YYHQW5Nfu3OKcHGPA5DxjN5EVXWbUICry956fG0Pxrljn8XTmhmgPRG7hk+
+#A1uVs8AjOerPzWTqoISloa2dSLXQAEjqRgxR4BZqtq1yc/koQj6Kk7kO1WcJx0nh
+#tLDqZGrQfZSBIczv6IY9trvsnCWTppsj8BwhAY4UlnSby4WHliU96oX2rrbEKhEW
+#T6OoXV2oQ4b5ax0/uJQiq9C1lj7KQVpeVb2LaN7TOEI2CpU2gLepbGgRBhiPcW1C
+#145n+xjD+68ND7w3n/JJRl0hx/t1e0trT0r/hp5XQcQD3gqb1IFGHSXrnG0rFNXf
+#958StKMdPmCwuu2zbO2TxBcmP/qlxhou/WxxldLqSQP9MZenGQNqSQcoNuVPdR+1
+#8qUneooSgYO6UetTzDw9TmmTx7KTp9hg5ZgKfmFtmpaROeAsu51e48Pz9is0Kn02
+#KuugkpiB3AO2u1PpAZ3k/d1H4ALRxRLAvhbsBALv3MvAokBFSwKuJaBIrY5lHEX8
+#ZEvdg65Lrw84dlMwCvk8HwwWOMF+8uWGek/A/jWppOfX7Z7T7na2o8ixJxODEg8v
+#V/8g7v6Kk2K+DDbCn4Cu0QOmQppnAcT842PhuwKEgt+MYV3UepLurmrdvOI8lBvK
+#d1cbD5QdGlviDtEBExw7XdC4Kd6zWvDAPV8i79NtmPwtEiUd3NZyfuwra6uVeMS2
+#Yi7io+5X+ROS3aisURyHuYC8AK1bLqG85Qxn5qUTLPmfmbFCrW0lIUzNSVvSl+TW
+#qt42Ho+xhHKQiT94Z9Iem5qYy/R6bZStOtyTLDuc/6Qf5qBxLuON5h/PIF4uKhp7
+#9d9jquZQs7KRn0aXCL+U29GDCMoOxFGe8hjPnZcAMG5sdvq6GAP1Hqld81zTXXPQ
+#nH3aBkqQlWP42XhdTTj4rF68EgpRsWrUs2VR/Ew3idnyHVgfR+/LPO3xwgEL3Re0
+#zOYbIZxBCZUSeQZXMPtHUv4DGmCXc84JSyqjKVK7zD5qEicPD4G9OWej3jb+DQqX
+#5BzD/HvoLeL2fn7gFG35VfupLIFYG6i2VOOly1ERIk7ZppY6urU3y5qF2ia1ou6Z
+#+LNvNCbOZS2umauwC51r3ASvwrSSwKtvPOQeJeknTFG8fxcsRtPGrqA70DSkNO6M
+#IQMz2c9x83JwNaqyMe8xv1NdJj907MUaM4xCyJ0cEHKD0csQ40DOZxR1cDoksTgW
+#wC0n/PubQIssMgPCBbQeexDFwHh7DEi5VRUNenM4pmuHiQE7lJIf4WyWHYwrI3Wf
+#dugg7BNP0S47E1BgWL5LEKVVgSQGsEwikjw1xO2P7UPCLumMEpIe4oIN/7fbtQ9a
+#acxbKQ1zWx3pRCfV69F0TWziJrNkkezHUsanILWuYaDHpYta0dpw2rMhSd9N4klg
+#rvRZecrZwYJY6COx3uKFsgmpPDbrf1TfBa1W1ojyYmovZ3AY5A52X6Q4ddGMh53W
+#pxOLF3CDMLnKoszP3FzPfhh1Gv0mNaa+ar8FIPvEd/GaK/yQMMTju/z32HPyYW5N
+#bOkfruwXtgL9+67ph7/tu/aNL3m3uTvPD9KxY9dN8KnduPTsdzjR9SwvDRAx0XeW
+#ziXRgPURj6lMp/JUh1mIJsTwaBhzFj5CUL7A/ry1dDicfk3ZRSE25eBZ9+sIGMyq
+#Q4DBqNpfBVGnV7XPb9Cvtxi3/tCfpTVHkMhOSb6FibAkkcJE4ZdKLELriPBdpQB7
+#1iuHCkuDMFrtwbVjIrivFPP586VEZP1SPDP6aVW0yPBMSbu1R3VMP3oagPJORxTc
+#cNlMJf6HTcOpEJx4CYtNFrShhhDke4/ECk8MKyAl9A5R+uyqia0P+PkVvFHHxB2l
+#wTUMc2A1TzHlPyi4XbXSFHLbSHKhEc3tCyGFa56temAPHYq7G30qY3lyVNiwojVe
+#arXsgUD0PUPxgBvUwejqw0eYutKmn+uph6ZWFbiob5A5IV2t00jp0KrQYzRqYMIB
+#HBh8+OFUylAOH1Zz73QjWK1Si4j37WOgoEXZqmUciAfXBjUnOwnsAXKnOIe+h4mt
+#mwNNgAMdXlv77fZnfbUW2rbPNTNJldoS+xrmV8h7KTYktthzd5nv424bqdyXV8hu
+#jVdORtkOT8MYWn4LytqXttVsTAyirGabbkGTsUYsgdx1CQWG/orWeZVZpXoYswAZ
+#e+yYROAorHE4z9sReLy7FgndCDFGpZQW7pdGVOr6KKpyRaY9NPoi2CZR+tq11Nk8
+#j7ONe39918e6kGLr0rHGtghCkm2k95TuM2QwK4GOsLqzZkt3i1TttRf12m+PWU32
+#ODWCYSpfNVxtqHvkIEjAHCKU1Toa6o5upl/U02XFFZYvjNgaluSvLWhulbEqrYu5
+#03dWMIRrtKShSSdjmOoUnUeI2ERTJ1WqorP9BS5M6F3NLV1vFlWqmHNEiHLCHgBJ
+#8Gq0Y0lEdcQgjPniHLjnwdk8k18RVRSEv36/PYFp85QaKktkHrslTEJLJ2RP10g4
+#qfOllNEGZ3/9fV30C73B26RLeIn6MUheo/jJfF1kgfKvpUIA0i7Mu8l+pQzztVIQ
+#9mr8Q2a/nt/F/LajvdymFb22BJxVVGPvAGACTMf60D/m8M1jQTtEpsn5j/JbWRm0
+#/NWStjKQ8ymKL9ny1b48gkNaA64Ri62l6DtOvLHQV+XCMfSnhXDEnroJyAhdmZk7
+#phP1J5zVRgSRlh2FdFCy5vg7r0ah3XQV4lM4fO7oaoEIsPp8CQTCQdyCDpaFXIaq
+#pC3NtM1pGj0VC6l6KqMSfvd+DAtHGd2h+vuR15c03xnhHw5lsaXqIkeGEsR7tUAK
+#TtOZOtMy0Omm4pComZ9zvp/sTlfyVZDvMWblJNpKgMhWR7A55PX9O5EcsU5WAtwN
+#ZQS3IPCOOLr7soPlwRFqMkmhT4VfvBpfTrhuqnDqDkjR9RAvrz1x3vddsCDm+HOw
+#j+60RhM38a6UENKJbvJP5dyup+n5X2BkkFNm97bD4UPLm2EeT8gGrOPAnQ1/+qVO
+#ofds/BJBJq9U+Qu1F+UIm5QLd93GKOR3JM29GLyxxvF+FrCfEpWVI7U8s45bOLW4
+#erOCYYp3kGCyF5Z1ydl+RVOL/QI9e7RcebKHa+c7S334HPUWAzJ5Ygkz6TOVSJxZ
+#SldcdAfCRabBuC+zoK7oLzDEK/6C7QuxbcQL3rDbSpJsZ6b9oXf80cKqf/vryO57
+#PXPpXcrwGEzoSE5iSVvP/H8K7UDGhEbpFVumsNxDe81+9ksa3w2B4UguiYr908od
+#OGCKCuGNbFEvVocxeBKtti/8dWEoKXhMbg8X/LG0j96otj4keE+h6l3a9axpIn6r
+#Mfs+D4u4MRaJ+In0CAm4dBK1STGpoNQ8IkMwPkqLHtUZ85s0Eaosud1LsXbY7+Bv
+#z/b3YZKcui38v6dIa/LA8DQ13fswDaaq7+wEz7xy6l1VsGHCN1JvBAQVx0djv/IT
+#a9FnbkfrzGZhRC+YMRdOH1w9iczopJFJMQoU/tMC857TTECauQzZgbTGEVWlCL0b
+#Z/lKv0nNWgDiYzaKrKJuBiyTpDasoeTTFaNXQ67hF9RyVdxiTp6GpDL4TiGOnIBM
+#jsmVeYT37AoUMLmIcwGdTudBer6D79Hy7mdxZBxlCuwS6aozjueKPnxu3xRQBFDq
+#yQXlWiehthMXZNKLeHoQ1kNhRu/rwGFpfckraMnF7AH4YZhqXWAHpYwWuRjAaLZ7
+#M+1zls/9uYDB2BBx4Nftd2zVF5xHboBMtxTvo9q4/GUxDBKlFH6yuaaZZaoScNeF
+#eS8+D95L3PFlU1S1JEw0wBe1UeMh34UOQ8bzsPsfEusNF2hxco7FH0pPWHV25vH/
+#AhNoeoKfuAJHSGyapLkmRWt7kJ7FESNUcXO86Rfq+/4PtNLm+gAAAAAAAAAAAAAA
+#AAAAAAAAAAAAAAAHEBceJSwwNQ==
+#-----END ML-DSA-87 SIGNATURE-----
