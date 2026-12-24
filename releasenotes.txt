@@ -1,11 +1,11 @@
-v1.4.7      - PATCH: New main menu item (u) checks GitHub for a newer version, shows its release notes, and 
+v1.4.9      - PATCH: New main menu item (u) checks GitHub for a newer version, shows its release notes, and 
               installs it. It installs only a release signed with the key in SIGMON's own key block. It keeps the
               old copy as a backup, then restarts into the new one. When run at a terminal, it checks once a day
               and shows a banner when an update is waiting. The daily check can be turned off in Settings.
             - PATCH: A key folder or file typed as C:\... is now converted even when the shell has no 'which', as
               in MSYS2, Cygwin or WSL. If a path can't be converted, SIGMON says so and lists the forms that shell
               accepts.
-            - PATCH: As IOCMON is meant to run on your PC, when started on a router, SIGMON now warns at every
+            - PATCH: As SIGMON is meant to run on your PC, when started on a router, SIGMON now warns at every
               start and asks y/n before going on. It also notes that settings kept in RAM are lost at reboot.
             - PATCH: SIGMON documentation now adds a "Setting up on Windows (Git Bash)" section. It covers
               installing Git for Windows, where to put sigmon.sh and your keys, and why to use Git Bash rather
@@ -14,11 +14,21 @@ v1.4.7      - PATCH: New main menu item (u) checks GitHub for a newer version, s
               release copy, and checks a copy again only once it changes. The signing history no longer slows the
               Keys screen as it grows.
             - PATCH: The top of the main menu now says whether the running copy is genuine. SIGMON checks it
-              against the release key in its own key block, with the same check it uses on updates. A verified
-              copy shows the date and version it was signed, its file name and project, and the key that signed it.
+              against the release key in its own key block, with the same check it uses on updates. A verified copy
+              shows the date and version it was signed, its file name and project, and the key that signed it.
             - PATCH: If the copy was changed after it was signed, it reads NOT VALID with the reason. A red banner
               above the title asks you to reinstall it from GitHub. SIGMON will continue working after you
               acknowledge with a y/n so that you don't lose access to your project(s).
+            - PATCH: New Settings item (5) can store your passphrases, so you don't have to type them each time you
+              sign. It is off by default, and a stored passphrase is NOT secure: it is kept in sigmon.cfg as base64 
+              text, which anyone who can read that file can turn back into your passphrase. SIGMON explains this
+              and asks y/n before turning it on. Turning it off erases every stored passphrase.
+            - PATCH: A passphrase is stored the next time you type it, and is only ever used for its own key.
+              Settings and the Keys screen show in yellow which keys have one stored.
+            - PATCH: Signing can now run from a script. Once every key it needs has a stored passphrase, -sign and 
+              -signfile ask nothing.
+            - PATCH: Fixed: signing failed after you switched to another key set, or deleted a key and made a new
+              one of the same type, without restarting SIGMON.
 
 v1.4.2      - PATCH: Each file now carries a #Signature: line with the project, file name, version, signing
               algorithms and key fingerprints. Both signatures cover it, so it can't be changed afterwards. The
