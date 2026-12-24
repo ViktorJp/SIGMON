@@ -1,24 +1,60 @@
-# SIGMON v1.4.2
+# SIGMON v1.4.9
 Asuswrt-Merlin Secure Script Signature and Authentication Tool
 
-Released: 2026-Dec-22
+Released: 2026-Dec-23
 
 ![The main menu, with three example projects: one switching keys through a bridge release, one with a step to do, one ready](screenshots/sigmon-main-menu.png)
 
-# SIGMON - release signing for your scripts
-
 SIGMON (`signing/sigmon.sh`) signs shell scripts and web pages so that copies of them, and anyone checking them, can confirm
-a file really came from you and wasn't changed on the way. This guide describes SIGMON v1.4.0; its screenshots show made-up
+a file really came from you and wasn't changed on the way. This guide describes SIGMON v1.4.9; its screenshots show made-up
 keys, projects and paths.
 
-SIGMON ideally runs on your PC in Git Bash, or any POSIX shell with openssl. Signing ECDSA needs OpenSSL 3.2 or later (for
+SIGMON runs on your PC in Git Bash, or any POSIX shell with openssl. Signing ECDSA needs OpenSSL 3.2 or later (for
 deterministic signatures), and ML-DSA and SLH-DSA need 3.5 or later. The machines that only check signatures can use any
 OpenSSL version for ECDSA and RSA-PSS; checking ML-DSA or SLH-DSA needs 3.5 or later there too.
+
+## Setting up on Windows (Git Bash)
+
+SIGMON is meant to run on your PC, where your private key and the files you sign are kept. On Windows it runs in Git Bash:
+
+1. **Install Git for Windows** from https://git-scm.com. It includes Git Bash, and the `openssl` and `curl` SIGMON uses.
+   Recent versions come with OpenSSL 3.5, which covers every key type; `openssl version` in Git Bash shows yours.
+2. **Make a folder for SIGMON** on your PC, for example `C:\Users\you\sigmon`, and put `sigmon.sh` in it: the `sigmon.sh`
+   file of the latest release, https://github.com/ViktorJp/SIGMON/releases/latest
+3. **Open Git Bash** from the Start menu and start SIGMON:
+
+   ```
+   cd /c/Users/you/sigmon
+   sh sigmon.sh
+   ```
+
+   Use Git Bash, not PuTTY: PuTTY opens a terminal on your router, so whatever you start there runs on the router.
+4. **Choose a key folder** when SIGMON asks at its first run, for example `C:\Users\you\.signing-keys`. It is created if it
+   doesn't exist. Keep it outside any git repository, and back it up (see "First run" below).
+5. **Keep your scripts' source files on the PC.** If they only exist on your router, copy them over first, for example with
+   WinSCP (a file-copy tool that works like PuTTY) or `scp`. Sign them on the PC, then copy the signed files from the
+   release folder to the router, or publish them.
+
+Folders and files can be typed as `C:\Users\you\...` or in the shell's own form (`/c/Users/you/...` in Git Bash). SIGMON
+converts a `C:\` path with `cygpath` (Git Bash, MSYS2, Cygwin) or `wslpath` (WSL). A shell with neither gets the `C:/...`
+form when it can see that drive; otherwise SIGMON asks for the path in the shell's own form.
+
+### On a router
+
+SIGMON isn't meant to run on a router, but it can if you truly want it to. On a router (one with `/jffs` and `nvram`) it warns
+every time it starts: the private key would be kept on a device that faces the internet, and the files to sign must be on the
+router too. At a terminal it then asks whether to go on; run from a script, it only warns. If SIGMON's settings folder is in
+RAM there (as `~/.sigmon` is on Asuswrt-Merlin), the warning says so: set `SIGMON_HOME` to a folder on `/jffs` or a USB drive
+to keep the settings across reboots.
+
+If you tried SIGMON on the router before setting it up on your PC, delete the copy of `sigmon.sh` there, and its settings
+folder `.sigmon` in the home folder if there is one. The settings folder holds no keys: keys are only ever in the key folder
+you chose, so if you made a key on the router, move that folder to your PC.
 
 ## How signing works, in short
 
 - **A key pair** is two matching keys. The **private key** makes signatures; it stays on this PC, encrypted with a passphrase
-  you type each time you sign. The **public key** checks signatures; it goes into your scripts and is safe to publish.
+  you type each time you sign (unless you choose to store it, which is not secure). The **public key** checks signatures; it goes into your scripts and is safe to publish.
 - **Signing** adds a signature block at the end of each file, worked out from everything above it. If one character of the
   file changes, the signature no longer matches.
 - **Checking** uses the public key inside the copy the user already has: tools that confirm a script is genuine read it
@@ -32,6 +68,11 @@ OpenSSL version for ECDSA and RSA-PSS; checking ML-DSA or SLH-DSA needs 3.5 or l
 - **Back up** the key folder to somewhere offline, such as a USB stick (Keys, Back up keys). The private keys stay
   encrypted with your passphrase in the backup.
 - Use a long passphrase (12 characters or more) and don't store it next to the key.
+- Leave **storing passphrases** off (Tools, Settings, 5) unless you accept the risk described in "Storing passphrases".
+- Keep each private key protected with **600,000 iterations** (the Keys screen shows it). After SIGMON re-protects an older
+  key, make a new backup and destroy the old ones, which keep the weaker protection.
+- In your script's update code, **install an update only when the check returns 0**, and pass the file's name (see "The
+  update check").
 - **Publish your key's fingerprint** (Keys, Full public keys), for example in your README, so users can confirm
   a signature came from your key.
 - Use **one key per type for all of your scripts**: one key of each type to protect, back up and publish.
@@ -83,8 +124,10 @@ just cut the post-quantum part out.
 ## What it signs
 
 - **Shell scripts** (`.sh`, for Asuswrt-Merlin routers): the signature is a `#` comment block at the very end, after a
-  `#Signed: <UTC date> (v<version>)` line. Each is checked with `bash -n` (a bash shebang), else `dash -n` or `sh -n`.
-- **Web pages** that go with a script (`.asp`, `.htm`, `.html`): the same block wrapped in `<!-- -->`, after `<!-- Signed: ... -->`.
+  `#Signature: ...` line naming the file and how it was signed, and a `#Signed: <UTC date> (v<version>)` line. Each is checked
+  with `bash -n` (a bash shebang), else `dash -n` or `sh -n`. The exact layout is under "Signature format" below.
+- **Web pages** that go with a script (`.asp`, `.htm`, `.html`): the same block wrapped in `<!-- -->`, after
+  `<!-- Signature: ... -->` and `<!-- Signed: ... -->`.
 - **With a post-quantum key:** its signature comes first, in its own section (`#-----BEGIN ML-DSA-87 SIGNATURE-----` to
   `#-----END ML-DSA-87 SIGNATURE-----`, named after the type, such as `SLH-DSA-SHA2-128s`, inside its own `<!-- -->` on a
   page), signing everything above it. The usual block follows, with the ECDSA/RSA signature over everything above it, the
@@ -93,7 +136,11 @@ just cut the post-quantum part out.
 - **A post-quantum key alone:** the section is the last thing in the file, and there is no usual block.
 - Every other file is refused, including scripts without the `.sh` extension. Rename one to `.sh` in the source folder to
   sign it. A `.sh` or page file holding binary data is refused too.
-- Files signed before are fine: SIGMON replaces the old signature when it signs again.
+- Files signed before are fine: SIGMON takes the old signature off when it signs again, and says how many lines it took off.
+- **A marker line in the content is refused.** A line reading exactly `#-----BEGIN SIGNATURE-----` is where every check starts
+  reading the signature. If one sits in the middle of a file (in code, in text the script prints, or in a page comment), or an
+  old signature at the end is damaged, SIGMON refuses to sign and names the line, rather than cutting the file there. Build such
+  a line from two strings in your code. After signing, SIGMON also checks that the signed copy holds every line of the file.
 
 The version on the Signed line comes from a `version=` or `Version=` line (quoted or not) in a script, or from a `vN.N` in
 a comment on a page's first five lines. With none, the Signed line has only the date.
@@ -120,7 +167,25 @@ SIGMON's own settings and project list are in `~/.sigmon/` (`SIGMON_HOME` moves 
 
 ![The main menu, with three example projects: one switching keys through a bridge release, one with a step to do, one ready](screenshots/sigmon-main-menu.png)
 
-The top line shows the key folder. Below it come your keys, one per line: the type, the start of its fingerprint, and what
+The top line shows the key folder. Under it, **SIGMON Authenticity** says whether this copy of SIGMON is the one that was
+signed, and its path. SIGMON checks itself against the release key in its own `SIGMONKEYS` block, with the check it uses on
+updates, once each time it starts (and again if the file changes):
+
+| Status | Meaning |
+|---|---|
+| **verified** | Its signature matches. The next two lines give its Signed line (date, version, file name and project) and the key or keys that signed it, marked **your key** when one of them is in your key folder, with the time of the check |
+| **NOT VALID** | It was changed after it was signed, or signed as another file; the reason follows. SIGMON asks before it goes on (below), and a red banner above the title says so on every main menu: download the release from GitHub to be sure you have a genuine copy |
+| **not checked** | It can't be checked here (the reason follows): no openssl that reads its key (post-quantum keys need OpenSSL 3.5), or a shell that can't run the check |
+| **not signed** | A working copy: it holds a release key but no signature. When it is a project's source file, the line names the signed copy to run |
+| **no release key** | Its `SIGMONKEYS` block is empty, so it can't check itself |
+
+**A copy that reads NOT VALID asks first.** Before the menu opens, and before `-sign`, `-signfile` and `-putkey`, it shows the
+reason and asks "Use this copy anyway? [y/n]". `n`, or no answer, stops it. When SIGMON isn't at a terminal (a script, or
+its input or output piped) it can't ask, so it refuses and exits with 1. The other states never ask, so a working copy
+starts as usual. This catches a damaged or edited copy; someone who alters SIGMON on purpose can take the check out too.
+An update is safer: the copy you already have checks it before installing it.
+
+Below that come your keys, one per line: the type, the start of its fingerprint, and what
 each project uses it for (`MYSCRIPT: signs now`, `switch target`, `signs the bridge releases`, `old key kept in the key
 block`, or `spare: no project uses it`). Then it lists your projects. Each entry shows its state (**ready**, **step N to
 do**, **step N to do before signing** or **ready, N warning(s)**), the keys it signs with and their fingerprints, its
@@ -133,9 +198,13 @@ B**, with the keys that sign its bridge releases now, the keys it switches to, a
 | a number | **Release that project**: its seven steps, then signing |
 | `n` | **New project**: the same seven steps, from the start |
 | `k` | **Keys**: every key with its details and use, and their upkeep (below) |
-| `t` | **Tools**: verify signed files, sign a single file, delete a project, settings (key folder, key set in use, openssl) |
+| `t` | **Tools**: verify signed files, sign a single file, delete a project, settings (key folder, key set in use, openssl, the daily update check, storing passphrases) |
 | `h` | **Help**: the steps, the code SIGMON adds and how your script uses it, and a practice project |
+| `u` | **Update SIGMON**: check GitHub for a new version, see what's new, and install it (see "Updating SIGMON") |
 | `e` | Exit |
+
+When the last check found a newer SIGMON on GitHub, a yellow banner at the top of the main menu says so, and `u` reads
+**Update SIGMON: vX is available**.
 
 ## Keys (k)
 
@@ -143,10 +212,17 @@ The Keys screen shows each key you hold:
 
 - its **type and strength** (security in bits; NIST category for post-quantum types) and the **date** its file was made;
 - its full **fingerprint**;
-- its **files**, and whether the private key is encrypted;
+- its **files**, whether the private key is encrypted, and its **protection**: how many PBKDF2-SHA256 iterations turn your
+  passphrase into the file's key. Keys SIGMON makes use 600,000. A key made with openssl's default (2,048, also SIGMON's
+  before) shows in yellow; after you next sign with it at a terminal, SIGMON offers to re-protect it with 600,000. The key and
+  the passphrase stay the same, so no project or user is affected, and the new file replaces the old one only once it opens
+  with your passphrase and holds the same key. Backups made before keep the old protection: make a new backup and destroy
+  the old ones. Run from a script (input not typed), signing only prints a note;
+- a yellow **passphrase** line while SIGMON stores that key's passphrase (see "Storing passphrases");
 - its **last signing**: the date (UTC), project, file and version of the newest file it signed. SIGMON records every file it
   signs in `~/.sigmon/history.log`, and also checks each project's release copies with every key, so releases signed before
-  the history existed count too;
+  the history existed count too. It keeps what it found for each copy in `~/.sigmon/keyscan.cache` and checks a copy again
+  only once its content changes (or the keys, the openssl command or SIGMON itself do);
 - what each project **uses it for** (a key no project uses reads "spare: it can be deleted"), and a new key waiting during
   a key change.
 
@@ -166,6 +242,33 @@ Its items:
 
 **Tools, Settings, Key set in use** picks among the key sets already in the key folder; it never saves a name with no files.
 To rename your key files, use Rename here.
+
+## Storing passphrases (Tools, Settings, 5)
+
+By default SIGMON asks for a key's passphrase each time it signs, and never stores it. Settings item 5 can store it instead.
+It is **off** until you turn it on, and SIGMON shows a warning and asks y/n first:
+
+> **A stored passphrase is not secure, and you store it at your own risk.** It is kept in `~/.sigmon/sigmon.cfg` as base64
+> text. Base64 is not encryption: anyone who can read that file can turn it back into your passphrase in a second.
+
+- It doesn't protect you from malicious actors. Any person, program or malware able to read your files gets the passphrase, and
+  so does anyone who obtains a copy of the file (a stolen PC or disk, a backup, a synced folder). With your key files as
+  well, they can sign files as you, and copies of your scripts accept those as genuine updates.
+- Anyone, or any program, using your account can sign with SIGMON without typing anything.
+
+**How it works:** turning it on stores nothing yet. The next time you type a passphrase, to sign or to make a key, SIGMON
+stores it once it has opened its key. Each one is stored for its own key, by the key's fingerprint, so a method with two keys
+stores two, and renaming, moving or changing keys never mixes them up. From then on signing uses it, and says so. If a stored
+passphrase doesn't open its key, SIGMON asks for the right one and replaces it.
+
+**Where it shows:** Settings lists the keys with a stored passphrase, and the Keys screen marks each one, in yellow.
+
+**Turning it off** (item 5 again) erases every stored passphrase. SIGMON can't show them, and a key can't sign without its
+passphrase, so make sure you know them first; Back up keys doesn't copy them either. Copies of `sigmon.cfg` made while it
+held them still do: destroy those. Deleting a key, or replacing it in a key change, erases its stored passphrase.
+
+**From the command line:** once every key a project signs with has a stored passphrase, `-sign` and `-signfile` ask
+nothing (see "Commands").
 
 ## Help and the practice project (h)
 
@@ -256,32 +359,114 @@ that was altered or signed by someone else. Step 6 offers to add that check: `re
 `releasesigverify`, placed right after the function holding your key block, with the lines reported. Say no if your script
 doesn't update itself, or if you write your own; the choice is remembered.
 
-Your script then calls it on a downloaded copy:
+Your script then calls it on a downloaded copy, and installs it **only on 0**:
 
 ```sh
-releasesigverify "$newcopy" sh
+releasesigverify "$newcopy" sh "" myscript.sh
 case $? in
-  0) mv -f "$newcopy" "$script" ;;                          # genuine: install it
-  1) rm -f "$newcopy"; echo "Update refused: $relsigerr" ;;  # altered: don't install it
-  *) echo "Update could not be checked: $relsigerr" ;;       # unsigned, or no openssl: your choice
+  0) mv -f "$newcopy" "$script" ;;                          # genuine, signed as myscript.sh: install it
+  *) rm -f "$newcopy"; echo "Update refused: $relsigerr" ;;  # anything else: don't install it
 esac
 ```
 
-The results are 0 genuine; 1 altered, or signed with another key; 2 can't be checked here (no `openssl`, or a post-quantum
-signature alone where openssl is older than 3.5); 3 not signed; 4 no key in this copy. The reason is in `$relsigerr`; on
-success `$relsigfp` and `$relsigsigned` hold the key fingerprint and the Signed line, and `$relsigpq` is 1 when the
+The results are 0 genuine; 1 altered, signed with another key, or (with a name) signed as another file; 2 can't be checked
+here (no `openssl`, or a post-quantum signature alone where openssl is older than 3.5); 3 not signed; 4 no key in this copy.
+The reason is in `$relsigerr`; on success `$relsigfp` and `$relsigsigned` hold the key fingerprint and the Signed line,
+`$relsigfile` and `$relsigproject` the file and project named on the Signature line, and `$relsigpq` is 1 when the
 post-quantum signature was checked too (`$relsigpqkind` its type, `$relsigpqfp` its key). Use `asp` instead of `sh` for a
-web page. The check reads an RSA key as RSA-PSS (salt length 32), a P-384 key with SHA-384, a P-521 key with SHA-512, and
+web page, with the page's name.
+
+Why only 0 should install, and what each argument guards against:
+
+- **Unsigned (3) and can't check (2) are not safe to install.** Whoever can replace your download (a stolen account, a
+  hijacked mirror) just leaves the signature out, and an unsigned copy plus a fake post-quantum section reads 2 on a router
+  whose openssl is older than 3.5. A router with no `openssl` can then never update itself; its users install by hand.
+- **The name** (the fourth argument, empty third for the default key) refuses a genuine file you signed for another script
+  with the same key. It reads the Signature line, so releases signed before SIGMON wrote that line are refused when a name
+  is given: start passing the name in a release signed with this SIGMON, and the next release is checked by it.
+- **An older release** passes the signature check: it is genuine, just old. If your script decides "newer" from an
+  unsigned version file, compare the new copy's own version line with your script's before installing it.
+- A copy checking **itself** (for example at startup) can't be stopped this way: someone who changes the script on purpose
+  can take the check out too. The check that protects users is the one their installed copy runs on an update. The check reads an RSA key as RSA-PSS (salt length 32), a P-384 key with SHA-384, a P-521 key with SHA-512, and
 any other ECDSA key as P-256. It prefers an `openssl` that knows the file's post-quantum type, and then requires a matching
 post-quantum signature whenever the key block holds a post-quantum key that openssl can read. It was tested under bash, dash
 and BusyBox ash, with OpenSSL 3.5 and with an openssl that has no ML-DSA or SLH-DSA.
 
 If the script already has a `releasesigverify` that can't check the project's method, step 6 warns, and offers to replace
-that function (the lines it replaces are reported) with SIGMON's version, which is called the same way.
+that function (the lines it replaces are reported) with SIGMON's version, which is called the same way. A check added by an
+earlier SIGMON ignores the name argument; step 6 says so, and `sh signing/sigmon.sh -snippet <project>` prints the current
+one to put in its place.
 
 **Backups:** before SIGMON writes a key or code into a script, it copies the file as it was to `~/.sigmon/backups/`.
 Every change is checked with the script's syntax checker first (`bash -n`, else `dash -n`), and a script with Windows (CRLF)
 line endings is never edited.
+
+## Signature format
+
+So that anyone can check a signed file without SIGMON, this is the exact layout. Every line ends with a single LF (no CR),
+and nothing follows the last line. A script signed with an ECDSA/RSA key and a post-quantum key:
+
+```
+<the file's content, ending with LF (SIGMON adds one if it was missing)>
+#Signature: sigmon/1 project=<project> file=<file> version=<version> sig=<algorithm> key=sha256:<64 hex> pq=<type> pqkey=sha256:<64 hex>
+#Signed: <YYYY-MM-DD HH:MM:SS> UTC (v<version>)
+#-----BEGIN <type> SIGNATURE-----
+#<post-quantum signature, base64, 64 characters a line>
+#-----END <type> SIGNATURE-----
+#-----BEGIN SIGNATURE-----
+#<ECDSA/RSA signature, base64, 64 characters a line>
+#-----END SIGNATURE-----
+```
+
+- The **post-quantum signature** covers every byte above its BEGIN line (the content, the Signature line and the Signed
+  line). The **ECDSA/RSA signature** covers every byte above `#-----BEGIN SIGNATURE-----`, the post-quantum section included.
+- With an ECDSA/RSA key alone there is no post-quantum section, and no `pq=`/`pqkey=`. With a post-quantum key alone there is
+  no `#-----BEGIN SIGNATURE-----` block, no `sig=`/`key=`, and the post-quantum section is the last thing in the file.
+- On a **page**, the Signature and Signed lines are `<!-- Signature: ... -->` and `<!-- Signed: ... -->`, and each signature
+  part sits in its own comment: a line `<!--`, the `#` lines as above, a line `-->`. Each signature covers every byte above its
+  own `<!--` line.
+- The **Signature line** holds, separated by single spaces: `sigmon/1` (the format; a later format changes the number);
+  `project=` (absent for a file signed on its own); `file=` (the file's name); `version=` (absent when the file has none);
+  `sig=` and `key=`, the ECDSA/RSA algorithm and key; `pq=` and `pqkey=`, the post-quantum type and key. The algorithms are
+  `ecdsa-p256-sha256`, `ecdsa-p384-sha384`, `ecdsa-p521-sha512` and `rsa-pss-sha256-salt32` (PSS, MGF1 with SHA-256, salt
+  length 32); the post-quantum type is the word in its marker lines (`ML-DSA-87`, `SLH-DSA-SHA2-128s`, ...). A key is the
+  SHA-256 of the public key in DER form, the fingerprint SIGMON shows. The line is covered by both signatures, so it can't
+  be changed without breaking them. It describes the file; a checker still decides how to check from the key it trusts,
+  never from this line.
+- ECDSA signatures are DER-encoded and deterministic (RFC 6979); ML-DSA and SLH-DSA sign the bytes themselves (no separate
+  hash), deterministically too.
+
+Checking a signed script by hand (here P-384 with ML-DSA-87; use `-sha256` for P-256, `-sha512` for P-521, and add
+`-sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:32` for RSA-PSS):
+
+```sh
+f=myscript.sh
+n=$(grep -n '^#-----BEGIN SIGNATURE-----$' "$f" | cut -d: -f1)
+head -n $((n - 1)) "$f" > body
+sed -n "$((n + 1)),\$p" "$f" | sed '$d; s/^#//' | openssl base64 -d > sig
+openssl dgst -sha384 -verify p384.pub -signature sig body
+q=$(grep -n '^#-----BEGIN ML-DSA-87 SIGNATURE-----$' "$f" | cut -d: -f1)
+head -n $((q - 1)) "$f" > pqbody
+sed -n "$((q + 1)),$((n - 2))p" "$f" | sed 's/^#//' | openssl base64 -d > pqsig
+openssl pkeyutl -verify -pubin -inkey mldsa87.pub -rawin -in pqbody -sigfile pqsig
+```
+
+For a page, each part starts one line earlier (its `<!--`) and ends one line later (its `-->`):
+
+```sh
+f=mypage.asp
+n=$(grep -n '^#-----BEGIN SIGNATURE-----$' "$f" | cut -d: -f1)
+head -n $((n - 2)) "$f" > body
+sed -n "$((n + 1)),\$p" "$f" | sed '$d' | sed '$d; s/^#//' | openssl base64 -d > sig
+openssl dgst -sha384 -verify p384.pub -signature sig body
+q=$(grep -n '^#-----BEGIN ML-DSA-87 SIGNATURE-----$' "$f" | cut -d: -f1)
+head -n $((q - 2)) "$f" > pqbody
+sed -n "$((q + 1)),$((n - 4))p" "$f" | sed 's/^#//' | openssl base64 -d > pqsig
+openssl pkeyutl -verify -pubin -inkey mldsa87.pub -rawin -in pqbody -sigfile pqsig
+```
+
+Each `openssl` line prints `Verified OK` or `Signature Verified Successfully` for a genuine file. Files signed before SIGMON
+wrote the Signature line have the same layout without that line.
 
 ## Changing a key (Keys, c)
 
@@ -330,6 +515,32 @@ the release flow shows that screen while a switch is under way, and until the ol
 
 A project never released with a key switches at once. `c` cancels a switch under way and takes the new keys back out.
 
+## Updating SIGMON (u)
+
+`u` on the main menu reads `version.txt` from SIGMON's GitHub repository and compares it with this copy's version. When
+GitHub lists a newer one, it shows the release notes of every version since yours and asks before installing it. It then
+downloads `sigmon.sh` from the latest GitHub release and installs it only when:
+
+- it is the version `version.txt` names (a release not published yet is refused, and you can try again later);
+- its signature checks out with a release key held in this copy, in the `SIGMONKEYS` block of `sigmonkeys()`, using the
+  same check SIGMON adds to your scripts. Where openssl can read a post-quantum key there, that signature must match too;
+- it was signed as `sigmon.sh`;
+- it passes a shell syntax check.
+
+Anything else is refused, with the reason, and this copy stays as it is. The copy an update replaces goes to
+`~/.sigmon/backups/sigmon.sh.<date>`, and the new version starts by itself. A copy holding no key in `SIGMONKEYS` can't
+check a download, so it installs nothing: download the new version from the release page yourself and replace your copy.
+
+**The daily check:** when the main menu opens at a terminal, SIGMON asks GitHub at most once a day (when, and the version
+found, are kept in `~/.sigmon/update.check`). A failed check waits for the next day too, and nothing is downloaded until you
+choose `u`. Tools, Settings, item 4 turns the daily check off; `u` still checks when you choose it. SIGMON run from a script
+or with a command-line switch never checks.
+
+**Publishing a SIGMON release** (for SIGMON's maintainer): sign `sigmon.sh` as a SIGMON project. Step 5 finds the
+`SIGMONKEYS` block and writes your release key into it, so the published copy can check the next one. Step 6 reads
+**done**: SIGMON checks its own updates with the code it already holds, so nothing is added. Publish the signed copy as the
+release's `sigmon.sh` first, then `version.txt`, and run the signed copy: its main menu reads **verified**.
+
 ## Commands
 
 ```
@@ -345,19 +556,33 @@ sh signing/sigmon.sh -fingerprint                         show the public keys a
 ```
 
 `-sign` shows the seven steps first and refuses while one of steps 1-5 is to do. Before asking for the passphrase it checks
-LF line endings, the shell syntax, that the key block holds your current key, and the check command. It warns, and asks
-before going on, when a file's version is older than its last signed copy, when users of the last signed copy don't hold
+LF line endings, the shell syntax, that the key block holds your current key, and the check command. It warns when a file's
+version is older than its last signed copy. It warns, and asks before going on, when users of the last signed copy don't hold
 the signing key, or when the script's update check can't verify the method. With two keys it asks for both passphrases,
 checks each key is in the key block, and the tamper test must read BAD for each signature on its own.
+
+**Signing without prompts** (a script, a scheduled task, a build): store the passphrases first (Tools, Settings, 5; read the
+warning there), and sign once with each key so they are saved. When every key the run needs has a stored passphrase, `-sign`
+and `-signfile` ask nothing, at a terminal or not, and exit with 0 when every file was signed:
+
+- a warning that would ask "Sign anyway?" stops the run with exit code 1, because your users' copies could refuse that file. To
+  sign it anyway, use the menu;
+- during a method switch it signs another bridge release. It never makes the switch; the menu does;
+- a passphrase that is missing or no longer opens its key is asked for at a terminal. Without one, the run stops with exit code 1.
+
+Two safety questions stay, at a terminal only: a copy of SIGMON that fails its own signature check, and SIGMON started on a
+router. In a script the first refuses and the second only warns.
 
 ## Files
 
 | Path | What |
 |---|---|
-| `~/.sigmon/sigmon.cfg` | Key folder, key set in use (the key files' name), openssl command |
+| `~/.sigmon/sigmon.cfg` | Key folder, key set in use (the key files' name), openssl command, the daily update check, and your passphrases as base64 text if you turned that on (not secure) |
 | `~/.sigmon/history.log` | Every file SIGMON signed: date, project, file, version, key type and fingerprint |
+| `~/.sigmon/keyscan.cache` | What the Keys screen found when it checked each release copy, kept until the copy, the keys, the openssl command or SIGMON change; safe to delete |
 | `~/.sigmon/projects/<name>.cfg` | One per project: folders, files, method (and a switch under way, or the old key kept after one and the releases signed since), key block, your choices on steps 5 and 6, check command |
-| `~/.sigmon/backups/<file>.<date>` | A script as it was before SIGMON wrote a key or code into it |
+| `~/.sigmon/backups/<file>.<date>` | A script as it was before SIGMON wrote a key or code into it, or SIGMON itself before an update replaced it |
+| `~/.sigmon/update.check` | The last check for a new SIGMON on GitHub: when, and the version found |
 | `~/.sigmon/keychange-<method>` | A key change between its switch and the last project's release |
 | `<key folder>/<key name>.key`, `.pub` | The ECDSA key pair; the private key is AES-256 encrypted with your passphrase |
 | `<key folder>/<key name>-rsa.key`, `-rsa.pub` | The RSA-PSS key pair |
@@ -365,4 +590,5 @@ checks each key is in the key block, and the tamper test must read BAD for each 
 | `<key folder>/<key name>-mldsa44.*` ... `-slhdsa-shake-256f.*` | Post-quantum key pairs, one per type |
 | `<key folder>/<key name>[-<type>]-next.*` | A new key waiting for step 4 of a key change |
 | `<key folder>/retired/` | Replaced, lost, cancelled or deleted (retired) keys |
+
 
