@@ -5,7 +5,7 @@ v1.4.9      - PATCH: New main menu item (u) checks GitHub for a newer version, s
             - PATCH: New Settings item (5) can store your passphrases, so you don't have to type them each time you
               sign. It is off by default, and a stored passphrase is NOT secure: it is kept in sigmon.cfg as base64 
               text, which anyone who can read that file can turn back into your passphrase. SIGMON explains this
-              and asks y/n before turning it on. Turning it off erases every stored passphrase.
+              and asks y/n before turning it on. Turning it off erases every stored passphrase. @JB_1366!
             - PATCH: A passphrase is stored the next time you type it, and is only ever used for its own key.
               Settings and the Keys screen show in yellow which keys have one stored.
             - PATCH: A key folder or file typed as C:\... is now converted even when the shell has no 'which', as
