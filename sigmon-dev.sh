@@ -50,7 +50,7 @@
 #   <key folder>/old/                                   : encrypted copies of the old keys of scripts being moved to SIGMON
 # ============================================================================================================================
 
-toolversion="1.5.0"
+toolversion="1.5.1"
 sigmonhome="${SIGMON_HOME:-$HOME/.sigmon}"
 cfgfile="$sigmonhome/sigmon.cfg"
 projdir="$sigmonhome/projects"
@@ -1301,12 +1301,12 @@ keykdf() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# rewrapkey $1=private key file $2=passphrase $3=public key file re-encrypts it with $keyiter PBKDF2 iterations, same passphrase, replacing it only once the new file opens and holds the same key
+# rewrapkey $1=private key file $2=passphrase $3=public key file [$4=the one it has now, if another] re-encrypts it with $keyiter PBKDF2 iterations, replacing it only once the new file opens and holds the same key
 
 rewrapkey() {
-  local k="$1" pw="$2" pub="$3"
+  local k="$1" pw="$2" pub="$3" was="${4-$2}"
   rm -f "$k.rw" "$k.rw2" "$k.rwpub"
-  if ! printf '%s\n%s\n' "$pw" "$pw" | ossl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 -iter "$keyiter" -in "$k" -passin stdin -passout stdin -out "$k.rw" >/dev/null 2>&1; then
+  if ! printf '%s\n%s\n' "$was" "$pw" | ossl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 -iter "$keyiter" -in "$k" -passin stdin -passout stdin -out "$k.rw" >/dev/null 2>&1; then
     rm -f "$k.rw"; return 1
   fi
   tr -d '\r' < "$k.rw" > "$k.rw2"; rm -f "$k.rw"
@@ -3266,12 +3266,12 @@ oldkeysmissing() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# storeoldkey $1=private key file $2=its passphrase (or the new one, for a key with none) $3=public key file puts an encrypted copy into the key folder's old folder
+# storeoldkey $1=private key file $2=its passphrase (or the new one, for a key with none) $3=public key file [$4=the one it has now, if another] puts an encrypted copy into the key folder's old folder
 
 storeoldkey() {
   local t="$work/okcopy"
   rm -f "$t"; (umask 077; cat "$1" > "$t")
-  if ! rewrapkey "$t" "$2" "$3"; then rm -f "$t"; say fail "The encrypted copy of ${1##*/} could not be made."; return 1; fi
+  if ! rewrapkey "$t" "$2" "$3" "${4-$2}"; then rm -f "$t"; say fail "The encrypted copy of ${1##*/} could not be made."; return 1; fi
   mkdir -p "$keydir/old" && chmod 700 "$keydir/old" 2>/dev/null
   if ! cp "$t" "$or_key" || ! cmp -s "$t" "$or_key" || ! cp "$3" "$or_pub"; then
     rm -f "$t" "$or_key" "$or_pub"; say fail "Could not write $or_key."; return 1
@@ -3285,7 +3285,7 @@ storeoldkey() {
 # importoldkeys asks where the old private keys are, finds the ones the releases are signed with whatever their names, and keeps encrypted copies
 
 importoldkeys() {
-  local v list f p pw="" newpw="" q fp r n=0 tries
+  local v list f p pw="" newpw="" q fp r n=0 tries none
   oldkeysmissing && { say ok "SIGMON has a copy of every old key it needs."; return 0; }
   if [ "$im_own" = "1" ]; then hl "SIGMON needs the private key(s) you sign with today, to sign with from now on:"; else
     hl "Copies your users have now accept an update only with the old signatures, so SIGMON has to make those for a few more"
@@ -3310,7 +3310,7 @@ importoldkeys() {
   echo ""
   exec 3< "$work/okl"
   while IFS= read -r f <&3; do
-    p="$work/okpub"; rm -f "$p"
+    p="$work/okpub"; rm -f "$p"; none="has no passphrase"
     if grep -q 'BEGIN OPENSSH PRIVATE KEY' "$f"; then say info "${f##*/}: an SSH key file, which openssl can't read; skipped."; continue; fi
     if grep -q 'ENCRYPTED' "$f"; then
       q=""
@@ -3320,13 +3320,14 @@ importoldkeys() {
       fi
       [ -n "$pw" ] && printf '%s\n' "$pw" | ossl pkey -in "$f" -passin stdin -noout >/dev/null 2>&1 && q="$pw"
       tries=0
-      while [ -z "$q" ] && [ "$tries" -lt 3 ]; do
+      [ -z "$q" ] && printf '\n' | ossl pkey -in "$f" -passin stdin -noout >/dev/null 2>&1 && none="opens with a blank passphrase"
+      while [ -z "$q" ] && [ "$none" = "has no passphrase" ] && [ "$tries" -lt 3 ]; do
         readsecret q "  Passphrase for ${f##*/} (Enter skips this file): " || q=""
         [ -n "$q" ] || break
         printf '%s\n' "$q" | ossl pkey -in "$f" -passin stdin -noout >/dev/null 2>&1 || { say fail "That passphrase does not open it."; q=""; tries=$((tries + 1)); }
       done
-      [ -n "$q" ] || { say info "${f##*/}: skipped."; continue; }
-      pw="$q"
+      [ -n "$q" ] || [ "$none" != "has no passphrase" ] || { say info "${f##*/}: skipped."; continue; }
+      [ -n "$q" ] && pw="$q"
       printf '%s\n' "$q" | ossl pkey -in "$f" -passin stdin -pubout 2>/dev/null | tr -d '\r' > "$p"
     else
       q=""
@@ -3334,11 +3335,14 @@ importoldkeys() {
     fi
     [ -s "$p" ] || { say info "${f##*/}: openssl can't read it; skipped."; continue; }
     fp="$(pubfingerprint "$p")"; ktype "$p"
-    case " $okm" in *"|$fp|"*) ;; *) say info "${f##*/}: $kt, not a key your last release was signed with; left out."; continue ;; esac
+    case " $okm" in *"|$fp|"*) ;; *)
+      case " $p_oldsigs" in *"|$fp|"*) say info "${f##*/}: $kt, one of your release keys; SIGMON has its copy already."; continue ;; esac
+      say info "${f##*/}: $kt, not a key your last release was signed with; left out."; continue ;; esac
     for r in $okm; do oldrec "$r"; [ "$or_fp" = "$fp" ] && break; done
     if [ -z "$q" ]; then
       if [ -z "$newpw" ]; then
-        hl "${f##*/} has no passphrase: anyone who gets the file can sign as you. Choose one for SIGMON's copy."
+        hl "${f##*/} $none: anyone who gets the file can sign as you. Choose one for SIGMON's copy of it."
+        hl "Your own file is not changed, and goes on working without one."
         while true; do
           readsecret newpw "  New passphrase (12+ characters recommended): " || { exec 3<&-; return 2; }
           [ "${#newpw}" -lt 8 ] && { say fail "Use at least 8 characters."; continue; }
@@ -3349,13 +3353,13 @@ importoldkeys() {
       fi
       q="$newpw"
     fi
-    storeoldkey "$f" "$q" "$p" || { exec 3<&-; return 1; }
+    if [ "$none" = "has no passphrase" ]; then storeoldkey "$f" "$q" "$p"; else storeoldkey "$f" "$q" "$p" ""; fi || { exec 3<&-; return 1; }
     n=$((n + 1))
     say ok "${f##*/}: your $or_type key; SIGMON has an encrypted copy now."
   done
   exec 3<&-
   if oldkeysmissing; then
-    [ -n "$newpw" ] && say info "Every old key copied without a passphrase of its own now has the one you just chose."
+    [ -n "$newpw" ] && say info "SIGMON's copy of every old key without a passphrase has the one you just chose. Your own files are unchanged."
     return 0
   fi
   for r in $okm; do oldrec "$r"; say fail "No file there holds the private key of $or_type $(printf '%.16s' "$or_fp")..., which makes $or_file$or_sfx."; done
@@ -7052,3 +7056,104 @@ case "$1" in
 esac
 
 exit 0
+#Signature: sigmon/1 project=SIGMON file=sigmon.sh version=1.5.1 pq=ML-DSA-87 pqkey=sha256:18a1b9ba7caff5565121beb48df032863c94acce406b3eb79374b04b8ade50de
+#Signed: 2026-12-26 19:31:25 UTC (v1.5.1)
+#-----BEGIN ML-DSA-87 SIGNATURE-----
+#bakRivkxv1FexegO+vwHI2SEGBP70SSHcJCDX6MWqBCBRRsZeAoYn5AZ5N9jApuE
+#RFNQ0IYEw2tTX5Agofyzwh9liv6r7tW7a1dcfsjOfuAq6cH5QijGXVAqMiHe7yn1
+#EhHOgLYT3x7+okAh8Hr3WX55fXcuCYVJmjEekGbukdfwhkAmmLwtk/JFAtYL0JmJ
+#Fgb8yTtIZLfuR6hNI8Qp3PqBnPMaJaeoQHX+xDMc3I65tKZAaYBzsSNdLdPMdmIi
+#tfEbkgrce0nCEeLbnyj9mfxN73cSnODdWXb+5UvEx9/G+QvvRHvVG5VGk5bxa8w6
+#4UeVWdTb04ntC+ciRutZPrx6b56WEjapymnI20bHmDObjcXAkZB2va7RIF6nkHlj
+#CU6S0TbJ8SQiH33ucVmK6mmCEwD0VnhPnDm43JpOA69p9T8PSu/2yOIQDUhV1I9S
+#STueNvWKTiM6nIWCKBnJ6EWbyFBH6+IgLAj+ZGEawr6ZAUgYKNlHM9MDfu1Wx55+
+#Ptl00KNkNOdlWT7pm686Pgl+d6rgg73Ep84VlWfczpnLySmxAUXvYMMKv/Xhk8OD
+#IJq9/c4AJkpH8dI5zsuCKnR2NlXQjZBdlA3DUAthnL1tBm3i/2T6cSBEhMQKFr8e
+#h+aUXebDcfcX9Nc9ogVUpXKc0do5eyVvKFif4RLCmAczNC65Phf5Y8F2VGaucH4K
+#8kEFAXHlOr/JRpBhophjxpC7V4vzcKfbaKIma9wJzILvXe75r5r/x2uECbKBCbtZ
+#lBuA6qi/HrQ3u3klh6obea5SiHPM+infactB/Kl1kPEzW7NYtTJ0J52LAWhv/zab
+#V4GhMQ+ZGcOi94Vq4ZFmUPcyoC4Vpmh4PKFPH3olp5aAOaiEx/ESJyyStQKqR5H1
+#tPJJsQq1X6h2UDiBYyK8eFQfAU5aby03rsxpa+k6MaUipbto+yTCHhXe1CYG8LRI
+#PQvW1/d7L+lsAFK+JUtm6CLHSfZpO5QlK6v82KZfZFWrxkQIjeb0Ihr5C5ah86Jw
+#OBnsizp00doL0cEspEg0iUIBRD4M7b0uPuqbSdoaLvO9It68pmP+JTys4ZQplVSp
+#1CA0HZcZdGNRnvSR54KUNSgcuP7kZFlJh1ipFcRQRLdmJQtPbcMe9a3uOadzVYBT
+#DM6yOHAesxkmVYCJDKr1WdghWdF36St0Cio/4F/vjLvMirnu0J7cvTLUsgTybxOC
+#JfmdNnCspI/N2CyS02Q5J0qMiLqsQ7hIkt61HopOFLTXq2k4qOOU95ew1eCeFAhN
+#mQ3ltpKPgiPgx0XwhELdiXUy2k0WMiP277K9cPmiYHaKkPkYuLqCtgz5TpaToNJR
+#XpxwbsxbXr9YvYaCeSlrTaNJeOItXd88MLwvzrMl4p5UQyTkfRPm77n6wusmWJWu
+#Sle42cejpBxKFCx17pQx98VqeZhKO9ytDZbztGqPPt0uohB+83QFEP70Jfk+eN+F
+#gRnUMkoPHpr2y+fcvZ6CnCAoRy8YZdQZGP83pNkoS30E3IHL6QfEXBKHmV9+sw0q
+#TtsfBX4Ftz+r9e3dp9CiFghQ1eRHLkt5Uac25QgstLdipTI3mFa4w3wVhwHDeD1r
+#YoIWM3VYBQI7GCyUyQffeJZyvuELcVoFswgHWoXISOC6GnevV1/7whRTHFU5GF9t
+#gOrTzngpurlqqgfUqY35PPscfHb5u7sI3ds9K5Qb2I0QfCNoMHjhsK45/15mJWml
+#b80cWmdpjiMBIG7HUxIUWgOyAeRWfeKL7lpRAWXQcPingc4/sNkbKirnv8nm3ho8
+#DL7w76adPm03m3PTDQuISViNUx09U62FKlxkLFSQIDGeULDdj9flFNxxRvczgKCp
+#JFNuqLqg6cHB8UenSh7f/JcjLY2AJJ3EEWng37iqJoWPDHN3+ESf+VnM6XiQtwi6
+#YrhuurWK7jlywn3qgJD7/S7BOFawCWUK9kDC8PrgEZt78/MhNwH7oSGblIEXVp2L
+#JYNt97mxAwNmfnPVDQ5Mt/GrkmFPgZixKv1w2ev7Ko/rDWqzoCuoAshNvTU5r4II
+#gBOhDFMqFOvl3yqP903K/gvShE3dcjRb8sBZM8sp6yxt9TKPMOpTISj1Oor5kUpR
+#wzEZtSl6+szNSXtwiopKDgPKbYxGYOfh8uhSz+jEMcPjZqPb4CT/pkIcdUFZLAtO
+#Zj3U9UXHQBFygV9po5UHYQtbxNvL85mLQjqCzUJzVTBveLrX4tjIeo7b33MJIawm
+#DrfAFhNhK0c6ZzU4VTYCdrCwIfyu3oozMlPqJi3vfz6oBNPHZeOxBA9ZFOzGU1nj
+#/jUuZAJpFprSsu5YAjwBvQw9XmtvBMLJMjkaAYP9PodAfgCcg4M2rbMwQmdtW7mg
+#IcPVA+0tbVa0wVdE7ks8g9X/oDLbxJcFxQBQ3bP6jdYk3o3tuaAHVJKg4juX7cyK
+#sGn+BRV+QX9jwgh/72JPjG/7yTvsJoa4xql0K7v+3OTNiER04Qm8ZqCGvZTnaZme
+#odQgbzqUe83zaYrUJyGbHN+DpfNMC57P01sXXUBiHo30s73sldntEkYdYtczvEgy
+#l45oWv0mlZ+hwjA+e58McpUPHNvrueQYYqmVUQlgCItyJ7No+VLNk6AeXMeCeiJA
+#eCgbB+GB4lueoIoXp0Ra4DH7nWeXpDyjhrAxsDMhzBldqZGIHhUoyc8L35FIOTv6
+#PTmGLWgJayEUVETcrRankXzeEWVEVd/BRKGXpBJixqFfYLP5BK8MbTxlYAdy/99e
+#wy4qZvGTH/+xU/FoqDvDJ2qOirFaYMVANLb8q2O1zgyjxbCUocUfBX8iQPSxErhU
+#YuvNvwZfVMotD4lWSP+DNZAjcBSZRseIeB6BaJeQcMI6FMBOtElUt7Lg7VlZGTgv
+#A3oTiCvaCUX+SQ1Zh1/Om3fKgjYXFEziJgv+8FNF5vVlv5sjPFRRemyNHAwIFYf7
+#X3So1BEQUhaH9X8U75C05GmLrmO2QGdb8r037Fr0xcwVbnZR9/rW4asgSWAvdq/k
+#Iv1giPxBsOZH3/X4ZTtI41K2llU4/UFJ4SopatixV+rGJXxzZEY8eXKkxnmDupw1
+#0DsswXxFXw3aVeAKDGxoMXLG3YI9uwZquCdn7ERfcQro7UIdOGWJluhRMwoYGo6k
+#RzlVAdu1wL9JOgdDr95gEsgvcrrrkeeJZQIgZgze7APy9u/ZwMlaMT1p2XLterFq
+#T7fg54YdwpBpUsWF+b3x19LpPXIoAKGBx933H7vdCDjaAMT0NgLfe/kXGALDOLRO
+#3fX1PaYbCjBdVYzAGBMR6KOCixwAyOSNpRC8H/dGR5pJQ/goEVRDh+IrhxoASN/N
+#W6ty3DWQM60fidYO1mYBm4Hz2gyz+nDdIso7LrWNzBfOUtjTU3Ib4ux0Rn5FD6WE
+#GefSQc/UshBxUM6kPxGUj+Pl4KT1mfXWzNb1LHDhUTaZ/0/2aC8Tzq03ZC0O2VWf
+#3odBE+MQgKFyjGRmrp2AZi+iOXTfpIFqQwIunr7hmrV9WN4QwnwuNdB1lkFyf1WI
+#2VdYsX6vP3thRdT9ya2YPbQ8sGfzTMTbKP5LP4gLIAEWQph4tO9QQw31rJKf1UUn
+#om56NEiK06s5/KTAG532lNjA8nuc+wXzWRWZ9bpM47Qd2VhiPiHWDEfNhNAZpq8R
+#N56Tg15lKYnoxQbKoaXucvA/de2RyGezSWs+tx+xr+lRSd1MyIFO0lG02foojpOt
+#5eFHJN92EI3EF38Jf9QOYXS3Z/6BhzjGptkLA15Rl/qgohYLN2VDKkpzfYS9yt1B
+#i2lXXfZWj9SS+0+sDeBvZrNQ53CmQdiZa2OdJ2Y8CDZdDtDdbRW53SLxFkOcA/eO
+#HFNPRyh2lkrUoKn2KX4xcf+9sVr12NGJhZnpDh0njQWjEjSxkIrLUS4N2FL2wdZL
+#taT2/oHWYm5B4UKjLN3eXlNTIxEsCHNVxFw6JvnVbeTxSZlYACY5rqOxZPTRWPop
+#bQFsCkvik/CgbOwyJWp2iyrtTEHWwRIEaism4cP2t7h2m61calEXssMmFGqPzX+C
+#wrYCKr+liH13hMv5xV7CPHQZqa/nO/ZrUcXsj3/OM0gk1Ao1iEWKc8Hn5Ycb3gGj
+#wDeFTH0/eBflKKdQYjuXspmCmhdILom+7zIj01kJau4Q6EFO0NglU6CFs9cycsRL
+#Jg4/m2lp/uPYQfDYANDIpsXf4mqx/pcpbB9Gwdv3csBMn+KpSWz7lPSl4ANiECON
+#hSGtBN3z30YpMc8mq1DgMB2dAp8a/rz3VXG35j8pztFK4cJFFk4pfI6UnBkrwOBu
+#Q2W8ArP8np3zJe4D/OW5TIa4aCrBKJo2LHHELbcXh6rzunk046XyopAFA2CHyCZf
+#B+EcqVkNARjtfYBU2zLZrkD5RyL+qAYyHHJaCi4BnLjkLApWGnv05+TQzznvv3Jk
+#Xw5BBgfg0Ye3XhCnVbiYzz+3DbEBca2D4zozh5JoS1X+U9OTU+wJcoHbRxO1thbc
+#HH6h7Wg19dBG53GQQ2Edz/FNBodkdYZiU2Fwr/Uki0X+nwvcAxmuzVTKU3Rv2SjE
+#CQwOUJ1ob+2YsMHmIBHb8E2atqC8W/DzBJSquDR3PvPOMb0Lt1FDYVB1t2+uGX7I
+#krX1kBLqcl7BkIoZIjLAGHPZQn+0PHj4yclM3pa/OoGSX05lH9QeHf1G0Q7Oo5bd
+#nxEzEffK7cqkh374Fwh5xyRVAnjJTCVMWorIzaZQ8bUsB+vAnXREU5XyhgTFaglK
+#4dF291syenGeEQ6N05gbdcqPhlSbahUckfAbtT2tSJPlLAcX6+4eqniHkfMYoWjR
+#AGMhlvdfWeWNh047iQIJdKV9k9F7PgcWxuvbND77Bxi6DaEqoaxHjAssLEn3/YTx
+#iX7puwnmnf1tsoYoQavKzxTd4yV7rhFYpyvqmxVokmG41oJKaYm4p2gfoQfdo5Rc
+#e5jMnQ7m6gaoTUlfTsCHfCRaCyHRkOCpLX1LaPAG59byWhdN8PZYRiB06peCKH/K
+#Z4LLrcAFijssXZWpd+hfx8MhX0fQEPdOmDGt51045XhCF40v8KfnFUk/YpEHXO4i
+#hUbRb1NN8ROVU99bZ8RaXwdtGXpHYjmzI2O6nxgxmYvyqvCvfQ7/Y1uQ38nt0eEP
+#VSNZPItI2WZfaREgoHKRZkT2qtlVGi8kj6XRanT6dmf/c7vmCkzuOQb7IYMK0p6/
+#a5CrKLXBJ3+ek+qJJUQ3sLuYCwAkn3cJc7AXwVRvLlP7WWgyG+o25ZmV6LP5c5MW
+#0VFDmi6dinvn+QGZTBYupdYYfczJveXe7mwjUMRxyiMCwZN1/eXhSg3DGTKkYULg
+#KVyHiPy1NM3NQSNN4jVltI9RM//JrlgpnBxcqRNGMzbKASAemGjY6knzZBGnkgbh
+#D4FOyXA81RPUeJnWYAHZrfGiM+7aQ0rP2yJUYTrXu+CTHtay+Ubp8lT7eHDr4NDj
+#cbVOdJTQP4Lao8HgVAlc6L9an2i1ATTKz6x5oOyadeMoNCqp5mXmuKFbh4n8JHad
+#ChFDJkTUtBjT2UkgXqWz/YukfCysiz8MuERbLPlS2a4bh5/Em8RGu20aSl7PaakD
+#671x3fHBcvBU9Jr/hGoPTVxTxyeGMHr+s+YQVxPBu7gCi4FvK/uyqox0GRlj2ok4
+#5mFnM8Hr/pzAYvDwRwcDWSNyKw3x+N+ef7MZgJte/3il8oTgXizRI6uozzuSdF+z
+#gisM5edaPjWVIjx7itAGPufLTEY8QLn5SX/UWz0kBiDIc5g/5b6A9y93YzGJGJF5
+#20LNZSJ0JSunZwUQTUNbmKURigt9csAm2Nk4hyW1ypYeMiLG9WOWlvH5L3y8W9qQ
+#LZpCWWtm0Kt7mtEB0g1I3HjxoHdYTvC32n2zJqOZsBmdWnBjQuoyxJuaWjBhaPX9
+#SFbd0+oX9pkMKnfWtJWTyasZRV98lqcYyQ8OgMqWoVNz1RfGtcQXPtRvt1A+zYBR
+#xf8xX/HIYiAE2CgqGMYFtbM8aNjCnjHLB1vaHhmYjj2zobFaQclgvyDDedEcBIWn
+#7clKlmSMiH2czn3w1IHn+Lq1Su9HJRRJPo4U0fVG6Iw+lB06WW6CmLvL9fkxSEyt
+#xEGNnZ7X+RIujZjE0AYtUK+/w+LqkZWvtLzP3f8FJDJaAAAAAAAAAAAAAAAAAAAA
+#AAAAAAAAAAAAAAACDBEXHSUtMQ==
+#-----END ML-DSA-87 SIGNATURE-----
