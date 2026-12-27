@@ -1,3 +1,13 @@
+v1.5.2      - PATCH: Fixed an issue when importing an already signed script, where step 5 (update check) showed as
+              done even though the rewired update function still needed the old signature file. It now shows as
+              "to do" and offers the change, so updates keep working once the old signature files are gone.
+            - PATCH: Shortened the signing method list so that its longest line no longer wraps on screen.
+            - PATCH: Import now accepts old private keys that were encrypted with a blank passphrase.
+            - PATCH: Import now correctly says when SIGMON already has its own copy of an old key, instead of
+              saying that the key wasn't used to sign your last release.
+            - PATCH: Clarified that a new passphrase only protects SIGMON's own copy of an old key. The original
+              key file is never changed.
+
 v1.4.9      - PATCH: New main menu item (u) checks GitHub for a newer version, shows its release notes, and 
               installs it. It installs only a release signed with the key in SIGMON's own key block. It keeps the
               old copy as a backup, then restarts into the new one. When run at a terminal, it checks once a day
