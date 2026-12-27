@@ -1,7 +1,7 @@
-# SIGMON v1.4.9
+# SIGMON v1.5.2
 Asuswrt-Merlin Secure Script Signature and Authentication Tool
 
-Released: 2026-Dec-23
+Released: 2026-Dec-27
 
 ![The main menu, with three example projects: one switching keys through a bridge release, one with a step to do, one ready](screenshots/sigmon-main-menu.png)
 
