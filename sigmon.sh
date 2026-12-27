@@ -7,7 +7,8 @@
 # (inside <!-- --> for web pages), and the public keys that check it sit inside the script, in its key block.
 #
 # Usage:
-#   sh signing/sigmon.sh                                : menu: each project's release flow step by step, key changes, tools
+#   sh signing/sigmon.sh                                : menu: each project's release flow step by step, key changes, tools, and
+#                                                         importing a script that is signed already, with its keys (i)
 #   sh signing/sigmon.sh -sign <project> [file ...]     : sign a project's files (all, or the ones named) into its release folder
 #   sh signing/sigmon.sh -signfile <file> [folder] [m]  : sign one file into a folder (default: release/ beside it); m = method
 #   sh signing/sigmon.sh -verify <file> [file ...]      : check signed files against your public key(s)
@@ -29,10 +30,11 @@
 #   Copies with OpenSSL 3.5 or later require it; older ones check the ECDSA/RSA block, and can't check a post-quantum one alone.
 #
 # Files:
-#   ~/.sigmon/sigmon.cfg                                : settings: key folder, key name, openssl command (SIGMON_HOME moves it), and
-#                                                         your passphrases, only if you turn that on (base64 text: not secure)
+#   ~/.sigmon/sigmon.cfg                                : settings: key folder, key name, openssl command (SIGMON_HOME moves it), your
+#                                                         version names, and your passphrases, only if you turn that on (not secure)
 #   ~/.sigmon/projects/<name>.cfg                       : one per project: folders, files, method (and a switch under way, or
-#                                                         the old key kept after one), key block, check command
+#                                                         the old key kept after one), key block, check and after-signing
+#                                                         commands, and a move to SIGMON under way (how the old signatures are made)
 #   ~/.sigmon/backups/<file>.<date>                     : a script as it was before SIGMON wrote a key or code into it
 #   ~/.sigmon/keychange-<method>                        : a key change between its switch and the last project's release
 #   ~/.sigmon/history.log                               : every file signed: date, project, file, version, key type, fingerprint
@@ -45,9 +47,10 @@
 #   <key folder>/<key name>-mldsa65.key, -slhdsa-sha2-128s.key, ... : post-quantum key pairs, one per type
 #   <key folder>/<key name>[-<type>]-next.key, .pub     : a new key pair waiting to take over (Change a key)
 #   <key folder>/retired/                               : keys that were replaced, cancelled or deleted (retired)
+#   <key folder>/old/                                   : encrypted copies of the old keys of scripts being moved to SIGMON
 # ============================================================================================================================
 
-toolversion="1.4.9"
+toolversion="1.5.2"
 sigmonhome="${SIGMON_HOME:-$HOME/.sigmon}"
 cfgfile="$sigmonhome/sigmon.cfg"
 projdir="$sigmonhome/projects"
@@ -74,6 +77,7 @@ keydir=""
 keyname="sigmon-release"
 opensslbin="openssl"
 autoupdatecheck=1  # 1: the main menu checks GitHub for a new SIGMON once a day (Settings, 4)
+vernames=""  # names of the variables your scripts keep their version in, checked before version, Version and toolversion (Settings, 6)
 storepass=0  # 1: passphrases you type are kept in sigmon.cfg as base64 text, which is not secure (Settings, 5)
 storedpass=""  # the passphrases kept, space separated: <public key fingerprint>:<base64 of the passphrase>
 
@@ -96,6 +100,11 @@ sigproj=""  # the project being signed, for the signing history (empty for a sin
 interactive=0  # 1 when typing at a terminal: screens are cleared, results wait for Enter, errors stay 3 s; off for piped input
 [ -t 0 ] && [ -t 1 ] && interactive=1
 [ -n "$SIGMON_INTERACTIVE" ] && interactive="$SIGMON_INTERACTIVE"
+im_ctx=0  # 1 while a step runs from the screen that moves a signed script to SIGMON
+im_go=0  # 1 when a move has just begun, so the screen that follows is the move's
+im_own=0  # 1 while importing keys SIGMON goes on signing with (not old ones to phase out)
+kb_beside=0  # 1 while adding SIGMON's own key block next to one the script's own check uses
+oldpassvars=""  # the variables holding the passphrases of old keys typed in this run
 cliuse=0  # 1 for -sign and -signfile, which ask nothing when every passphrase they need is stored (unattended)
 autocheck=0  # 1 lets the main menu check for a new SIGMON: at a terminal only, so scripts never reach GitHub (SIGMON_AUTOCHECK overrides)
 [ -t 0 ] && [ -t 1 ] && autocheck=1
@@ -526,6 +535,7 @@ schemeswithkeys() {
 
 loadcfg() {
   [ -f "$cfgfile" ] && . "$cfgfile"
+  case "$vernames" in *[!A-Za-z0-9_" "]*) vernames="" ;; esac
   return 0
 }
 
@@ -542,6 +552,7 @@ savecfg() {
       echo "keyname=\"$keyname\""
       echo "opensslbin=\"$opensslbin\""
       echo "autoupdatecheck=\"$autoupdatecheck\""
+      echo "vernames=\"$vernames\""
       echo "storepass=\"$storepass\""
       [ -n "$storedpass" ] && echo "storedpass=\"$storedpass\""
     } > "$cfgfile"
@@ -584,6 +595,7 @@ say() {
     ok) printf "  ${CGreen}PASS${CClear}  %s\n" "$2" ;;
     fail) printf "  ${CRed}FAIL${CClear}  %s\n" "$2"; [ -n "$work" ] && : > "$work/errshown" 2>/dev/null ;;
     warn) printf "  ${CYellow}WARN${CClear}  %s\n" "$2" ;;
+    note) printf "  ${CYellow}NOTE${CClear}  %s\n" "$2" ;;
     *) printf "        %s\n" "$2" ;;
   esac
   return 0
@@ -773,7 +785,7 @@ passdrop() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# passkeep $1=public key fingerprint $2=passphrase $3=key type stores a passphrase that opened its key, when storing is on, and reads it back
+# passkeep $1=public key fingerprint $2=passphrase $3=key type, or its name, stores a passphrase that opened its key, when storing is on, and reads it back
 
 passkeep() {
   local b
@@ -827,7 +839,7 @@ passnames() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# unattended $@=key types succeeds for -sign and -signfile when each of those keys has a stored passphrase: such a run asks nothing
+# unattended $@=key types succeeds for -sign and -signfile when each of those keys (and the project's old ones) has a stored passphrase: such a run asks nothing
 
 unattended() {
   local m
@@ -838,6 +850,7 @@ unattended() {
     [ -n "$m" ] || continue
     mkeyinfo "$m"; passfind "$mfp" || return 1
   done
+  for m in $p_oldsigs; do oldrec "$m"; passfind "$or_fp" || return 1; done
   return 0
 }
 
@@ -847,6 +860,8 @@ unattended() {
 signpassreset() {
   local m
   for m in $methodlist; do unset "signpass_$m"; done
+  for m in $oldpassvars; do unset "$m"; done
+  oldpassvars=""
   return 0
 }
 
@@ -854,32 +869,40 @@ signpassreset() {
 # unlockkey $1=method gets that private key's passphrase once per run, the stored one or else typed, and checks it opens the key
 
 unlockkey() {
-  local m="$1" tries=0 p have
-  eval "have=\${signpass_$m:-}"
+  local have
+  eval "have=\${signpass_$1:-}"
   [ -n "$have" ] && return 0
-  mkeyinfo "$m"; mnames "$m"
+  mkeyinfo "$1"; mnames "$1"
+  unlockfile "signpass_$1" "$mk" "$mfp" "$ms"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# unlockfile $1=variable $2=private key file $3=its public key's fingerprint $4=its name gets its passphrase, the stored one or else typed, into the variable
+
+unlockfile() {
+  local tries=0 p
   passreload
-  if [ "$storepass" = "1" ] && passfind "$mfp"; then
+  if [ "$storepass" = "1" ] && passfind "$3"; then
     p="$(printf '%s\n' "$pb" | ossl base64 -d -A 2>/dev/null)"
-    if [ -n "$p" ] && printf '%s\n' "$p" | ossl pkey -in "$mk" -passin stdin -noout >/dev/null 2>&1; then
-      eval "signpass_$m=\$p"
-      say ok "$ms key: opened with the passphrase stored in sigmon.cfg (not secure; Tools, Settings, 5 turns storing off)"
+    if [ -n "$p" ] && printf '%s\n' "$p" | ossl pkey -in "$2" -passin stdin -noout >/dev/null 2>&1; then
+      eval "$1=\$p"
+      say ok "$4 key: opened with the passphrase stored in sigmon.cfg (not secure; Tools, Settings, 5 turns storing off)"
       return 0
     fi
-    say warn "The passphrase stored for your $ms key does not open it. Type the right one; it replaces the stored one."
+    say warn "The passphrase stored for your $4 key does not open it. Type the right one; it replaces the stored one."
   fi
   if [ "$storepass" = "1" ]; then
-    hl "Your $ms private key is encrypted. Type its passphrase to sign. Storing passphrases is on (Tools, Settings, 5), so once it"
+    hl "Your $4 private key is encrypted. Type its passphrase to sign. Storing passphrases is on (Tools, Settings, 5), so once it"
     hl "opens the key it is saved in $cfgfile as base64 text, which is not secure."
   else
-    hl "Your $ms private key is encrypted. Type its passphrase to sign (it is never shown or stored)."
+    hl "Your $4 private key is encrypted. Type its passphrase to sign (it is never shown or stored)."
   fi
   blank
   while [ "$tries" -lt 3 ]; do
-    readsecret p "  Passphrase for $mk: " || { say fail "No passphrase was typed, and none that opens your $ms key is stored (Tools, Settings, 5)."; return 1; }
-    if printf '%s\n' "$p" | ossl pkey -in "$mk" -passin stdin -noout >/dev/null 2>&1; then
-      eval "signpass_$m=\$p"
-      passkeep "$mfp" "$p" "$m"
+    readsecret p "  Passphrase for $2: " || { say fail "No passphrase was typed, and none that opens your $4 key is stored (Tools, Settings, 5)."; return 1; }
+    if printf '%s\n' "$p" | ossl pkey -in "$2" -passin stdin -noout >/dev/null 2>&1; then
+      eval "$1=\$p"
+      passkeep "$3" "$p" "$4"
       return 0
     fi
     say fail "That passphrase does not open the key."
@@ -908,17 +931,51 @@ ftype() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# fileversion $1=file prints its version: version=/Version= (else toolversion=) for a script, a vN.N in a comment on a page's first lines
+# verawk: awk functions that read a script's version line; verof(line) gives the rank of its name (1 is best, 0 is none) and sets verval
+
+verawk='
+  function veradd(n, r) { if (n in verrank) return; verrank[n] = r; verre = verre (verre == "" ? "" : "|") n }
+  function verinit(names,   i, n, a) {
+    n = split(names, a, " "); for (i = 1; i <= n; i++) veradd(a[i], i)
+    veradd("version", n + 1); veradd("Version", n + 1); veradd("toolversion", n + 2)
+    verpre = "^(readonly|export|declare|typeset)[ \t]+(-[A-Za-z]+[ \t]+)*"
+    verre = "^((readonly|export|declare|typeset)[ \t]+(-[A-Za-z]+[ \t]+)*)?(" verre ")="
+  }
+  function verof(l,   e, v) {
+    if (l !~ verre) return 0
+    sub(verpre, "", l); sub(/\r$/, "", l)
+    e = index(l, "="); v = substr(l, e + 1)
+    sub("^[\"" q "]", "", v); sub("[\"" q " \t;#].*", "", v)
+    if (v == "" || v ~ /[$`]/) return 0
+    if (v ~ /^[vV][0-9]/) v = substr(v, 2)
+    gsub(/[|]/, "/", v)
+    verval = v
+    return verrank[substr(l, 1, e - 1)]
+  }
+'
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# fileversion $1=file prints its version: from your version names, else version=/Version=, else toolversion= in a script; a vN.N in a comment on a page's first lines
 
 fileversion() {
-  local v
   if { ftype "$1"; [ "$ft" = "html" ]; }; then
     head -n 5 "$1" | sed -n 's/^<!--.*[[:space:]]v\([0-9][0-9.]*\)[^0-9.].*-->.*$/\1/p' | head -n 1
   else
-    v="$(sed -n "s/^[Vv]ersion=[\"']\{0,1\}\([^\"' #]*\).*/\1/p" "$1" | head -n 1)"
-    [ -n "$v" ] || v="$(sed -n "s/^toolversion=[\"']\{0,1\}\([^\"' #]*\).*/\1/p" "$1" | head -n 1)"
-    [ -z "$v" ] || printf '%s\n' "$v"
+    awk -v q="'" -v names="$vernames" "$verawk"'
+      BEGIN { verinit(names) }
+      (r = verof($0)) && (!best || r < best) { best = r; v = verval; if (r == 1) exit }
+      END { if (best) print v }' "$1" 2>/dev/null
   fi
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# vernote $1=file $2=label says so when a script has no version SIGMON can read; it never stops or asks anything
+
+vernote() {
+  { ftype "$1"; [ "$ft" = "hash" ]; } || return 0
+  [ -z "$(fileversion "$1")" ] || return 0
+  say note "$2: no version found, so its signature will carry only the date. If it has one, add the name of the"
+  say info "variable that holds it in Tools, Settings (6)."
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -1244,12 +1301,12 @@ keykdf() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# rewrapkey $1=private key file $2=passphrase $3=public key file re-encrypts it with $keyiter PBKDF2 iterations, same passphrase, replacing it only once the new file opens and holds the same key
+# rewrapkey $1=private key file $2=passphrase $3=public key file [$4=the one it has now, if another] re-encrypts it with $keyiter PBKDF2 iterations, replacing it only once the new file opens and holds the same key
 
 rewrapkey() {
-  local k="$1" pw="$2" pub="$3"
+  local k="$1" pw="$2" pub="$3" was="${4-$2}"
   rm -f "$k.rw" "$k.rw2" "$k.rwpub"
-  if ! printf '%s\n%s\n' "$pw" "$pw" | ossl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 -iter "$keyiter" -in "$k" -passin stdin -passout stdin -out "$k.rw" >/dev/null 2>&1; then
+  if ! printf '%s\n%s\n' "$was" "$pw" | ossl pkcs8 -topk8 -v2 aes-256-cbc -v2prf hmacWithSHA256 -iter "$keyiter" -in "$k" -passin stdin -passout stdin -out "$k.rw" >/dev/null 2>&1; then
     rm -f "$k.rw"; return 1
   fi
   tr -d '\r' < "$k.rw" > "$k.rw2"; rm -f "$k.rw"
@@ -1304,7 +1361,7 @@ askmethod() {
       i=$((i + 1))
       [ "$m" = "$1" ] && def="$i"
       have=""
-      if schhaskeys "$m"; then case "$m" in *+*) have=" (you have these keys)" ;; *) have=" (you have this key)" ;; esac; fi
+      if schhaskeys "$m"; then case "$m" in *+*) have=" (keys made)" ;; *) have=" (key made)" ;; esac; fi
       printf "    ${CGreen}(%d)${CClear} %-24s %s%s\n" "$i" "$(mshort "$m")" "$(mabout "$m")" "$have"
     done
     echo ""
@@ -1431,7 +1488,7 @@ askscheme() {
       i=$((i + 1))
       [ "$m" = "$1" ] && def="$i"
       have=""
-      if schhaskeys "$m"; then case "$m" in *+*) have=" (you have these keys)" ;; *) have=" (you have this key)" ;; esac; fi
+      if schhaskeys "$m"; then case "$m" in *+*) have=" (keys made)" ;; *) have=" (key made)" ;; esac; fi
       printf "    ${CGreen}(%d)${CClear} %-24s %s%s\n" "$i" "$(mshort "$m")" "$(mabout "$m")" "$have"
     done
     printf "    ${CGreen}(o)${CClear} %-24s %s\n" "Other" "choose the ECDSA/RSA key and the post-quantum key yourself (ML-DSA, SLH-DSA, P-521)"
@@ -1490,14 +1547,14 @@ findproject() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# loadproject $1=name reads a project into p_name, p_sourcedir, p_files, p_releasedir, p_method, p_nextmethod, p_oldmethod, p_oldsince, p_keyblock, p_checkcmd, p_checkcode
+# loadproject $1=name reads a project into p_name, p_sourcedir, p_files, p_releasedir, p_method, p_nextmethod, p_oldmethod, p_oldsince, p_keyblock, p_checkcmd, p_checkcode, p_aftersign and the p_import* values of a move to SIGMON
 
 loadproject() {
   local n
   findproject "$1" || { say fail "No project named $1. Start one with New project (n) on the main menu."; return 1; }
   n="$fp"
   p_name=""; p_sourcedir=""; p_files=""; p_releasedir=""; p_keyblock=""; p_checkcmd=""; p_method=""; p_nextmethod=""; p_checkcode=""
-  p_oldmethod=""; p_oldsince=""
+  p_oldmethod=""; p_oldsince=""; p_aftersign=""; p_import=""; p_importway=""; p_oldsigs=""; p_importsince=""; p_importok=""; p_importkeep=""
   . "$projdir/$n.cfg"
   p_name="$n"
   [ -n "$p_method" ] || p_method="ecdsa"
@@ -1518,6 +1575,15 @@ saveproject() {
     echo "p_oldsince=\"$p_oldsince\""
     echo "p_keyblock=\"$p_keyblock\""
     echo "p_checkcode=\"$p_checkcode\""
+    if [ -n "$p_import" ]; then
+      echo "p_import=\"$p_import\""
+      echo "p_importway=\"$p_importway\""
+      echo "p_oldsigs=\"$p_oldsigs\""
+      echo "p_importsince=\"$p_importsince\""
+      echo "p_importok=\"$p_importok\""
+      echo "p_importkeep=\"$p_importkeep\""
+    fi
+    [ -n "$p_aftersign" ] && printf "p_aftersign='%s'\n" "$(printf '%s' "$p_aftersign" | sed "s/'/'\\\\''/g")"
     printf "p_checkcmd='%s'\n" "$(printf '%s' "$p_checkcmd" | sed "s/'/'\\\\''/g")"
   } > "$projdir/$p_name.cfg"
 }
@@ -1583,7 +1649,7 @@ oldkeynote() {
     v="$(fileversion "$p_sourcedir/$f")"; [ -n "$v" ] && break
   done
   [ -n "$v" ] || v="$(date +%Y-%m-%d)"
-  case " $p_oldsince " in *" $v "*) return 0 ;; esac
+  case " $p_oldsince " in *" $v "*|*" v$v "*) return 0 ;; esac
   p_oldsince="${p_oldsince:+$p_oldsince }$v"
   saveproject
 }
@@ -1622,6 +1688,7 @@ function scaninit() {
   hd1 = "<<-?[ \t]*" q "[A-Za-z_][A-Za-z0-9_]*" q "[ \t]*$"
   hd2 = "<<-?[ \t]*\"[A-Za-z_][A-Za-z0-9_]*\"[ \t]*$"
   hd3 = "<<-?[ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*$"
+  hd4 = "<<-?[ \t]*(" q "[A-Za-z_][A-Za-z0-9_]*" q "|\"[A-Za-z_][A-Za-z0-9_]*\"|[A-Z_][A-Z0-9_]*)[ \t]*[>|]"
 }
 function scanreset() { inhd = 0; blocks = ""; loose = 0; fn1 = 0; curfn = ""; rpk = 0; rso = 0; chk = 0; pend = 0; pendrec = "" }
 function scanline(l, n,   t, s, nm, rec) {
@@ -1652,7 +1719,7 @@ function scanline(l, n,   t, s, nm, rec) {
     if (nm == "relsigopenssl" && !rso) rso = n
   }
   if (l ~ /^}/) { if (pend) { blocks = blocks pendrec ":" n ";"; pend = 0 } curfn = "" }
-  if (match(l, hd1) || match(l, hd2) || match(l, hd3)) {
+  if (match(l, hd1) || match(l, hd2) || match(l, hd3) || match(l, hd4)) {
     s = substr(l, RSTART + 2)
     hdtab = (substr(s, 1, 1) == "-")
     match(s, /[A-Za-z_][A-Za-z0-9_]*/); hdname = substr(s, RSTART, RLENGTH)
@@ -1699,17 +1766,16 @@ projfacts() {
   schparts "$p_method"; mkeyinfo "${sc:-$sq}"; t1="$mpt"; t2=""
   [ -n "$p_nextmethod" ] && { schparts "$p_nextmethod"; mkeyinfo "${sc:-$sq}"; t2="$mpt"; }
   kx="$(cat "$work/pkx.pem")"
-  SIGMON_K1="$t1" SIGMON_K2="$t2" SIGMON_KX="$kx" awk -v BINMODE=3 -v map="$map" -v hints="$methodhints" -v q="'" "$scanawk"'
-    function reset() { cr = 0; ver = ""; tver = ""; signed = ""; keys = ""; pk = 0; sig = 0; for (h in hm) seen[h] = 0; scanreset() }
+  SIGMON_K1="$t1" SIGMON_K2="$t2" SIGMON_KX="$kx" awk -v BINMODE=3 -v map="$map" -v hints="$methodhints" -v names="$vernames" -v q="'" "$scanawk$verawk"'
+    function reset() { cr = 0; ver = ""; vr = 0; signed = ""; keys = ""; pk = 0; sig = 0; for (h in hm) seen[h] = 0; scanreset() }
     function emit(   s, h) {
       scandone()
-      if (ver == "") ver = tver
       s = ""; for (h in hm) if (seen[h]) s = s (s == "" ? "" : ",") h
       gsub(/[|]/, "/", signed); gsub(/[|]/, "/", ver)
       printf "%s|%d|%s|%d|%s|%s|%d|%d|%d|%s|%d|%d|%d|%d\n", lab[fi], cr, ver, chk, s, signed, (keys != ""), (k1 != "" && index(keys, k1) > 0), (k2 != "" && index(keys, k2) > 0), blocks, loose, fn1, rpk, rso
     }
     BEGIN {
-      split(map, lab, " "); fi = 0; k1 = ENVIRON["SIGMON_K1"]; k2 = ENVIRON["SIGMON_K2"]; kx = ENVIRON["SIGMON_KX"]; scaninit()
+      split(map, lab, " "); fi = 0; k1 = ENVIRON["SIGMON_K1"]; k2 = ENVIRON["SIGMON_K2"]; kx = ENVIRON["SIGMON_KX"]; scaninit(); verinit(names)
       n = split(hints, hl, ";"); for (i = 1; i <= n; i++) if (hl[i] != "") { e = index(hl[i], "="); hm[substr(hl[i], 1, e - 1)] = substr(hl[i], e + 1) }
       for (h in hm) hn[h] = split(hm[h], ha, "|")
     }
@@ -1718,12 +1784,9 @@ projfacts() {
       l = $0
       if (l ~ /\r$/) { cr = 1; sub(/\r$/, "", l) }
       if (!sig && l == "#-----BEGIN SIGNATURE-----") sig = 1
-      if (ver == "") {
-        if (html) {
-          if (FNR <= 5 && l ~ /^<!--.*-->/) { s = l; while (match(s, /[ \t]v[0-9][0-9.]*/)) { ver = substr(s, RSTART + 2, RLENGTH - 2); s = substr(s, RSTART + RLENGTH) } }
-        } else if (l ~ /^[Vv]ersion=/) { v = substr(l, 9); sub("^[\"" q "]", "", v); sub("[\"" q " #].*", "", v); ver = v }
-        else if (tver == "" && l ~ /^toolversion=/) { v = substr(l, 13); sub("^[\"" q "]", "", v); sub("[\"" q " #].*", "", v); tver = v }
-      }
+      if (html) {
+        if (ver == "" && FNR <= 5 && l ~ /^<!--.*-->/) { s = l; while (match(s, /[ \t]v[0-9][0-9.]*/)) { ver = substr(s, RSTART + 2, RLENGTH - 2); s = substr(s, RSTART + RLENGTH) } }
+      } else if (vr != 1 && (r = verof(l)) && (!vr || r < vr)) { vr = r; ver = verval }
       for (h in hm) if (!seen[h]) { split(hm[h], ha, "|"); for (j = 1; j <= hn[h]; j++) if (index(l, ha[j])) seen[h] = 1 }
       if (l ~ /^#Signed: /) signed = substr(l, 10)
       else if (l ~ /^<!-- Signed: .* -->$/) { s = l; sub(/^<!-- Signed: /, "", s); sub(/ -->$/, "", s); signed = s }
@@ -1754,10 +1817,11 @@ kbset() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# kbpick sets kb_* for the loaded project (after projfacts): the key block named p_keyblock, else the only one found; kb_count counts all
+# kbpick sets kb_* for the loaded project (after projfacts): the key block named p_keyblock, else the only one found; kb_count counts all, kb_dup=1 when two blocks of one file share that name
 
 kbpick() {
   local i f b first="" firstf="" firsti=""
+  kb_dup=0
   kb_name=""; kb_file=""; kb_fi=""; kb_start=0; kb_end=0; kb_n=0; kb_hk1=0; kb_exact=0; kb_fn=""; kb_fnend=0
   kb_count=0; kb_all=""; kb_adopted=0; kb_loose=0; kb_loosefile=""; kb_chk=0; kb_chkfile=""; kb_chkfi=""; kb_hashfile=""; kb_hashfi=""
   i=0
@@ -1773,13 +1837,25 @@ kbpick() {
       kb_count=$((kb_count + 1))
       kb_all="$kb_all $i:$b"
       [ -z "$first" ] && { first="$b"; firstf="$f"; firsti="$i"; }
-      if [ -z "$kb_file" ] && [ "${b%%:*}" = "$p_keyblock" ]; then kbset "$b"; kb_file="$f"; kb_fi="$i"; fi
+      if [ "${b%%:*}" = "$p_keyblock" ]; then
+        if [ -z "$kb_file" ]; then kbset "$b"; kb_file="$f"; kb_fi="$i"; elif [ "$kb_fi" = "$i" ]; then kb_dup=1; fi
+      fi
     done
   done
-  if [ -z "$kb_file" ] && [ "$kb_count" -eq 1 ]; then
+  [ "$kb_dup" = "1" ] && { kb_file=""; kb_fi=""; kb_start=0; kb_end=0; kb_n=0; kb_hk1=0; kb_exact=0; kb_fn=""; kb_fnend=0; }
+  if [ -z "$kb_file" ] && [ "$kb_count" -eq 1 ] && [ "$p_import" != "1" ]; then
     kbset "$first"; kb_file="$firstf"; kb_fi="$firsti"; kb_adopted=1
   fi
   [ -n "$kb_file" ] || kb_name=""
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# ownblock succeeds when the key block kbpick set is the one a script's own signature check reads (not SIGMON's), so replacing its keys would break that check
+
+ownblock() {
+  [ "$kb_chk" = "0" ] && [ "$kb_n" != "0" ] && [ "$kb_hk1" != "1" ] || return 1
+  case "$kb_fn" in releasepubkeys|sigmonkeys) return 1 ;; esac
+  hasowncheck "$p_sourcedir/$kb_file"
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -1811,7 +1887,7 @@ fsname() {
 flowstate() {
   local i f t=0 bad="" files="" last="" pms pns v sup m miss="" wrong="" kl="" nk=""
   fs_block=0; fs_warn=0; fs_stop=""; fs_firstblock=""; fs_relkeys=0
-  mnames "$p_method"; pms="$ms"
+  mnames "$p_method"; pms="$ms"; svalid "$p_method" || pms="new"
   mnames "$p_nextmethod"; pns="$ms"
   if ! svalid "$p_method"; then fsset 1 block "not chosen yet" "pick a signing method; SIGMON makes its key if you have none"
   else
@@ -1857,11 +1933,11 @@ flowstate() {
     else pf "s$i" ver; files="${files:+$files, }$f${pv:+ v$pv}"; fi
     [ "$ft" = "hash" ] && t=1
     pf "r$i" signed; [ -n "$pv" ] && [ -z "$last" ] && last="$pv"
-    pf "r$i" keys; [ "$pv" = "1" ] && [ "$ft" = "hash" ] && fs_relkeys=1
+    pf "r$i" keys; [ "$pv" = "1" ] && [ "$ft" = "hash" ] && { pf "r$i" signed; [ "$p_import" != "1" ] || [ -n "$pv" ]; } && fs_relkeys=1
   done
   if [ -z "$p_files" ]; then fsset 3 block "none picked" "pick the script, and its web page if it has one"
   elif [ -n "$bad" ]; then fsset 3 block "${bad#; }" "fix the file, or change the list"
-  else fsset 3 done "$files${p_checkcmd:+; check command set}"; fi
+  else fsset 3 done "$files${p_checkcmd:+; check command set}${p_aftersign:+; after-signing command set}"; fi
   if [ -z "$p_releasedir" ] || [ "$p_releasedir" = "$p_sourcedir" ]; then fsset 4 block "${p_releasedir:-not set}" "pick a folder other than the source folder"
   elif [ -n "$last" ]; then fsset 4 done "$p_releasedir, last signed $last"
   else fsset 4 done "$p_releasedir, nothing signed yet"; fi
@@ -1884,6 +1960,7 @@ flowstate() {
     elif [ "$kb_hk1" = "1" ]; then fsset 5 fix "$v also holds a key that isn't yours (or an old one of yours)" "write your keys into it"
     elif [ "$kb_n" = "0" ]; then fsset 5 block "$v is empty" "write your public key into it"
     else fsset 5 block "$v holds another key, not your $pms key" "write your public key into it"; fi
+  elif [ "$p_import" = "1" ] && [ "$p_keyblock" != "-" ]; then fsset 5 fix "SIGMON's key block isn't in $kb_hashfile yet" "let SIGMON add it; your old keys stay in the script"
   elif [ "$kb_count" -gt 1 ]; then fsset 5 block "$kb_count key blocks found: pick the one SIGMON keeps current" "pick it in step 5"
   elif [ "$p_keyblock" = "-" ]; then fsset 5 warn "none, by your choice: nothing can check the signature" "step 5 adds one"
   elif [ "$kb_loose" != "0" ]; then fsset 5 fix "a public key at line $kb_loose of $kb_loosefile isn't inside a key block" "let SIGMON add a key block, or put the key in one"
@@ -1903,11 +1980,12 @@ flowstate() {
   elif [ "$p_checkcode" = "skip" ]; then fsset 6 opt "none, by your choice: updates are installed without a check" "step 6 adds it"
   else fsset 6 ask "none yet (optional)" "add it, or say your script doesn't need it"; fi
   fs_relwarn=""
-  if [ -n "$kb_fi" ]; then
+  if [ -n "$kb_fi" ] && [ "$p_import" != "1" ]; then
     pf "r$kb_fi" keys
     if [ "$pv" = "1" ]; then pf "r$kb_fi" k1; [ "$pv" = "1" ] || fs_relwarn="users of the last release hold another key and will refuse this one"; fi
   fi
   if [ "$fs_block" -gt 0 ]; then fsset 7 wait "after the steps marked to do"
+  elif [ "$p_import$p_importway" = "1own" ]; then fsset 7 warn "not by SIGMON yet: your own tool signs until the handover is finished" "finish the handover (its step 7)"
   elif [ -n "$fs_relwarn" ]; then fsset 7 warn "ready, but $fs_relwarn" "see Keys (k), Change a key, or the method switch in step 1"
   else fsset 7 ready "ready${last:+; last signed $last}"; fi
   return 0
@@ -1970,7 +2048,8 @@ stcreset() {
 # projectstate prints a short status for the loaded project from projectcounts: ready, ready with warnings, or the step to do
 
 projectstate() {
-  if [ "$cl_block" -gt 0 ]; then printf "${CYellow}step %s to do before signing${CClear}" "$cl_stop"
+  if [ "$p_import" = "1" ]; then printf "${CYellow}moving to SIGMON${CClear}"
+  elif [ "$cl_block" -gt 0 ]; then printf "${CYellow}step %s to do before signing${CClear}" "$cl_stop"
   elif [ -n "$cl_stop" ]; then printf "${CYellow}step %s to do${CClear}" "$cl_stop"
   elif [ "$cl_warn" -gt 0 ]; then printf "${CYellow}ready, %s warning(s)${CClear}" "$cl_warn"
   else printf "${CGreen}ready${CClear}"; fi
@@ -2024,15 +2103,25 @@ projectblock() {
     printf "        ${CDkGray}signs now   ${CClear} %s   (bridge releases)\n" "$kd"
     keydesc "$p_nextmethod"
     printf "        ${CDkGray}switching to${CClear} %s   (after the switch)\n" "$kd"
+  elif ! svalid "$p_method"; then
+    printf " %-52s %b\n" "signing method not chosen yet" "$(projectstate)"
   else
     mnames "$p_method"
     printf " %-52s %b\n" "$ms" "$(projectstate)"
     keydesc "$p_method"
-    printf "        ${CDkGray}signs with  ${CClear} %s\n" "$kd"
+    if [ "$p_import$p_importway" = "1own" ]; then printf "        ${CDkGray}will sign   ${CClear} %s   (after the handover)\n" "$kd"
+    else printf "        ${CDkGray}signs with  ${CClear} %s\n" "$kd"; fi
   fi
   if [ -n "$p_oldmethod" ]; then
     oldkeycount; keydesc "$p_oldmethod"
     printf "        ${CDkGray}old key     ${CClear} %s, kept in the key block (%s of %s releases since the switch)\n" "$kd" "$ok_n" "$oldkeyreleases"
+  fi
+  if [ "$p_import$p_importway" = "1own" ]; then
+    importcount
+    printf "        ${CDkGray}moving      ${CClear} handover: %s of %s releases published, still signed with your own tool\n" "$im_n" "$oldkeyreleases"
+  elif [ "$p_import" = "1" ]; then
+    importcount; oldsigdesc
+    printf "        ${CDkGray}moving      ${CClear} %s of %s releases signed both ways; old signatures: %s\n" "$im_n" "$oldkeyreleases" "${osd:-made by your after-signing command}"
   fi
   printf "        ${CDkGray}source      ${CClear} %s\n" "${p_sourcedir:-not set}"
   printf "        ${CDkGray}files       ${CClear} %s\n" "${fl:-none}"
@@ -2169,7 +2258,7 @@ crlfrefuse() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# keywho $1=fingerprint sets who to whose key it is: one of yours (current, new or retired) or not one of yours
+# keywho $1=fingerprint sets who to whose key it is: one of yours (current, new, retired, or old: from before a move to SIGMON) or not one of yours
 
 keywho() {
   local m f
@@ -2181,6 +2270,9 @@ keywho() {
   done
   for f in "$keydir"/retired/*.pub; do
     [ -f "$f" ] && [ "$(pubfingerprint "$f")" = "$1" ] && { who="your retired key ($(basename "$f"))"; return 0; }
+  done
+  for f in "$keydir"/old/*.pub; do
+    [ -f "$f" ] && [ "$(pubfingerprint "$f")" = "$1" ] && { who="your old key, from before the move to SIGMON"; return 0; }
   done
   return 0
 }
@@ -2199,7 +2291,7 @@ listkeys() {
   while [ "$i" -le "$c" ]; do
     fp="$(pubfingerprint "$d/k$i")"
     keywho "$fp"
-    [ "$who" = "not one of your keys" ] && lk_foreign=$((lk_foreign + 1))
+    case "$who" in "not one of your keys"|"your old key,"*) lk_foreign=$((lk_foreign + 1)) ;; esac
     printf "        %d. %.16s...  %s\n" "$i" "${fp:-unreadable}" "$who"
     i=$((i + 1))
   done
@@ -2255,6 +2347,11 @@ putkeysproject() {
     [ -n "$was" ] && [ "$was" != "-" ] && say info "$was isn't in $kb_file; using $kb_name, the key block SIGMON found there."
   fi
   [ -s "$work/pkx.pem" ] || { say fail "No $(mshort "$p_method") key yet. Open $p_name from the menu: step 1 makes it."; return 1; }
+  if ownblock; then
+    say fail "$kb_name in $kb_file (line $kb_start) holds the key(s) your script's own signature check uses, so SIGMON doesn't replace them here."
+    say info "Open $p_name from the menu: step 5 can add a key block of SIGMON's own beside it, or move the script to SIGMON step by step."
+    return 1
+  fi
   [ "$kb_hk1" = "1" ] || [ "$kb_n" = "0" ] || say warn "$kb_name held a key that isn't your current $(mshort "$p_method") key; it is replaced."
   writekeys "$p_sourcedir/$kb_file" "$kb_start" "$kb_end" "$work/pkx.pem" "$kb_name"
 }
@@ -2364,6 +2461,7 @@ replacelines() {
 # stephead $1=number $2=title prints one step's heading
 
 stephead() {
+  if [ "$im_ctx" = "1" ]; then printf "\n  ${CWhite}%s${CClear}\n" "$2"; return 0; fi
   printf "\n  ${CWhite}Step %s of 7 - %s${CClear}\n" "$1" "$2"
 }
 
@@ -2382,15 +2480,23 @@ fstep1() {
   stephead 1 "Signing key"
   if [ -n "$p_nextmethod" ] || [ -n "$p_oldmethod" ]; then vmethodswitch; return $?; fi
   hl "SIGMON signs with your private key, which only you hold: it stays on this PC, encrypted with a passphrase. Copies of"
-  hl "your script check each signature with the matching public key, which SIGMON writes into the script in step 5."
+  hl "your script check each signature with the matching public key, which SIGMON writes into the script in step $([ "$im_ctx" = "1" ] && echo 4 || echo 5)."
   hl "One key per type serves all of your projects. A post-quantum key (ML-DSA or SLH-DSA) adds a second signature: copies of"
   hl "your script on a system with OpenSSL 3.5 or later check both, older ones check the ECDSA/RSA one. Every openssl checks"
   hl "ECDSA and RSA. Other (o) offers every type: ECDSA P-521, ML-DSA-44/65/87, the twelve SLH-DSA sets, and post-quantum alone."
   def="$p_method"
+  svalid "$def" || def=""
+  if [ -z "$def" ] && [ "$im_ctx" = "1" ]; then
+    case "$p_oldsigs" in *ML-DSA*|*SLH-DSA*)
+      hl "Your releases carry a post-quantum signature now; a method with one (such as P-384 + ML-DSA-87) keeps that."
+      def="$(schemeswithkeys | tr ' ' '
+' | grep '+' | head -n 1)"; [ -n "$def" ] || def="ecdsa384+mldsa87" ;;
+    esac
+  fi
   [ -n "$def" ] || def="$(schemeswithkeys | cut -d' ' -f1)"
   [ -n "$def" ] || def="ecdsa"
   m="$(askscheme "$def" "")" || return 1
-  if [ -n "$p_method" ] && [ "$m" != "$p_method" ] && [ -f "$projdir/$p_name.cfg" ]; then
+  if svalid "$p_method" && [ "$m" != "$p_method" ] && [ -f "$projdir/$p_name.cfg" ]; then
     if releasedwithkeys; then vmethodswitch "$m"; return $?; fi
     say info "No release of $p_name holds a key yet, so it switches to $(mshort "$m") at once."
   fi
@@ -2449,7 +2555,7 @@ fstep2() {
 # fstep3 asks for the files to sign and the optional check command
 
 fstep3() {
-  local v
+  local v f
   stephead 3 "Files to sign"
   hl "Pick the files you publish: usually the script, plus its web page if it has one. Files signed before are fine: SIGMON"
   hl "replaces the old signature when it signs. It signs .sh scripts and their web pages (.asp, .htm, .html)."
@@ -2457,17 +2563,20 @@ fstep3() {
   v="$(askfiles "$p_sourcedir" "$p_files")" || return 1
   p_files="$v"
   echo ""
+  for f in $p_files; do vernote "$p_sourcedir/$f" "$f"; done
   hl "Optional: a command SIGMON runs in the source folder before every signing, to catch mistakes (for example, a script"
   hl "that checks the version numbers agree). If it fails, nothing is signed and its message is shown."
   blank
   if [ -n "$p_checkcmd" ]; then printf "  Check command [%s] (Enter keeps it, - removes it): " "$p_checkcmd"; else printf "  Check command (Enter for none): "; fi
   read -r v || v=""
   if [ "$v" = "-" ]; then p_checkcmd=""; elif [ -n "$v" ]; then p_checkcmd="$v"; fi
-  saveproject
+  saveproject || return 1
+  importoffer && return 2
+  return 0
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# fstep4 asks for the release folder
+# fstep4 $1=revisit asks for the release folder, and on a later visit for the after-signing command
 
 fstep4() {
   local v def
@@ -2478,7 +2587,9 @@ fstep4() {
   v="$(askfolder "Release folder" "$def" 0)" || return 1
   [ "$v" = "$p_sourcedir" ] && { say fail "The release folder must differ from the source folder, so working copies stay unsigned."; return 1; }
   p_releasedir="$v"
-  saveproject
+  saveproject || return 1
+  if [ "$1" = "revisit" ] || [ -n "$p_aftersign" ]; then askaftersign
+  else echo ""; say info "(To make something else from each signed copy, such as a checksum file, come back to step 4 later and set a command.)"; fi
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -2496,29 +2607,52 @@ kbnewname() {
 # fstep5 finds the script's key block by what it holds and writes your key into it, or adds one where there is none
 
 fstep5() {
-  local sel i b f
+  local sel i b f used="" rc
   stephead 5 "Key block"
   hl "The key block is the part of your script that holds your public key as text: the lines between one ending in <<'NAME'"
   hl "and one holding only NAME. Copies of your script check updates with it, and other tools read it to confirm a copy is"
   hl "yours. SIGMON finds it by what it holds, whatever its name, and keeps the key in it current."
   if [ "$fs_tag5" = "skip" ]; then echo ""; say info "$p_name has no shell script, so it needs no key block."; return 0; fi
-  if [ -z "$kb_name" ] && [ "$kb_count" -gt 1 ]; then
+  if [ -z "$kb_name" ] && [ "$kb_count" -gt 1 ] && [ "$p_import" != "1" ]; then
     echo ""
-    hl "Your files hold $kb_count key blocks. Pick the one that holds this project's release key:"
+    hl "Your files hold $kb_count key blocks. Pick the one SIGMON keeps current, or let SIGMON add one of its own:"
     i=0
     for b in $kb_all; do
       i=$((i + 1))
       f="$(echo $p_files | tr ' ' '\n' | sed -n "${b%%:*}p")"
       kbset "${b#*:}"
-      printf "    ${CGreen}(%d)${CClear} %s in %s, line %s (%s key(s))\n" "$i" "$kb_name" "$f" "$kb_start" "$kb_n"
+      printf "    ${CGreen}(%d)${CClear} %s in %s, line %s (%s key(s))%s\n" "$i" "$kb_name" "$f" "$kb_start" "$kb_n" "${kb_fn:+, in $kb_fn()}"
+      if [ "$kb_n" != "0" ]; then
+        sed -n "$((kb_start + 1)),$((kb_end - 1))p" "$p_sourcedir/$f" > "$work/kbnow.pem"
+        listkeys "$work/kbnow.pem"
+      fi
+      kb_file="$f"
+      ownblock && { used=1; printf "        ${CYellow}used by your script's own signature check: leave it as it is${CClear}\n"; }
     done
+    kb_name=""; kb_file=""
+    if [ -n "$used" ]; then
+      echo ""
+      hl "This script checks signatures with code of its own. With other keys in a block that check uses, copies made from this"
+      hl "script would refuse every update signed the way you sign now."
+      echo ""
+      printf "    ${CGreen}(i)${CClear} Move the script to SIGMON step by step, so that every copy out there keeps updating (recommended)\n"
+    fi
+    printf "    ${CGreen}(n)${CClear} Add SIGMON's own key block, and leave all of these as they are\n"
     blank
-    printf "  Key block (1-%d): " "$i"
+    printf "  Key block (1-%d, %sn): " "$i" "${used:+i, }"
     read -r sel || return 2
-    case "$sel" in ''|*[!0-9]*) say fail "Pick one by its number."; return 1 ;; esac
+    case "$sel" in
+      [Nn]) kb_beside=1; insertkeyblock; rc=$?; kb_beside=0; return "$rc" ;;
+      [Ii]) importbegin && return 2; return 1 ;;
+      ''|*[!0-9]*) say fail "Pick one by its number, or n."; return 1 ;;
+    esac
     b="$(echo $kb_all | tr ' ' '\n' | sed -n "${sel}p")"
     [ -n "$b" ] || { say fail "There is no key block number $sel."; return 1; }
     kbset "${b#*:}"
+    if [ "$(printf '%s\n' $kb_all | awk -F: -v f="${b%%:*}" -v n="$kb_name" '$1 == f && $2 == n { c++ } END { print c + 0 }')" -gt 1 ]; then
+      say fail "Two blocks there are named $kb_name, so SIGMON can't keep one of them apart from the other. Use n: SIGMON adds its own."
+      kb_name=""; return 1
+    fi
     p_keyblock="$kb_name"; saveproject
     flowstate
     [ -n "$kb_name" ] || { say fail "Couldn't read that key block again."; return 1; }
@@ -2533,11 +2667,30 @@ fstep5() {
     hl "SIGMON writes:"
     listkeys "$work/pkx.pem"
     listkeys "$work/kbnow.pem" > /dev/null
+    if ownblock; then
+      say warn "This script checks signatures with code of its own, and $kb_name holds the key(s) it uses. With yours in their place,"
+      say info "copies made from this script would refuse every update signed the way you sign now, and the copies your users have"
+      say info "refuse one signed only by SIGMON."
+      echo ""
+      printf "    ${CGreen}(i)${CClear} Move the script to SIGMON step by step, so that every copy out there keeps updating (recommended)\n"
+      printf "    ${CGreen}(a)${CClear} Add SIGMON's own key block, and leave this one as it is\n"
+      printf "    ${CGreen}(y)${CClear} Write your public key(s) into $kb_name anyway\n"
+      printf "    ${CGreen}(n)${CClear} Leave it for now\n"
+      blank
+      printf "  Choose (i, a, y, n): "
+      read -r sel || return 2
+      case "$sel" in
+        [Ii]) importbegin && return 2; return 1 ;;
+        [Aa]) kb_beside=1; insertkeyblock; rc=$?; kb_beside=0; return "$rc" ;;
+        [Yy]) writekeys "$p_sourcedir/$kb_file" "$kb_start" "$kb_end" "$work/pkx.pem" "$kb_name"; return $? ;;
+        *) say info "Left as it was."; return 1 ;;
+      esac
+    fi
     if [ "$lk_foreign" -gt 0 ]; then
       say warn "This takes out $lk_foreign key(s) that aren't yours here. Copies of your script that hold only such a key will refuse"
       say info "releases signed with yours, so their users would have to reinstall it by hand once. If your users run a release"
-      say info "carrying that key and you still have its private key, sign with that key instead: put it in your key folder"
-      say info "(Tools, then Settings) before going on."
+      say info "carrying that key and you still have its private key, answer n and use Import (i on the main menu): it takes in the"
+      say info "key you sign with now, so nobody has to reinstall."
     fi
     blank
     askyn "  Write your public key(s) into $kb_name now?" || { say info "Left as it was."; return 1; }
@@ -2553,7 +2706,7 @@ fstep5() {
 insertkeyblock() {
   local f="$p_sourcedir/$kb_hashfile" L name a
   echo ""
-  if [ "$kb_loose" != "0" ]; then
+  if [ "$kb_loose" != "0" ] && [ "$p_import" != "1" ] && [ "$kb_beside" != "1" ]; then
     say warn "$kb_loosefile holds a public key at line $kb_loose, but not between a <<'NAME' line and a NAME line, so SIGMON"
     say info "can't keep it current. Move it into such a block yourself, or let SIGMON add its own block now and delete the"
     say info "old key lines by hand afterwards."
@@ -2566,7 +2719,10 @@ insertkeyblock() {
   name="$(kbnewname "$f")"
   L="$(codeline "$f")"
   codepart key "$name" > "$work/kbcode.sh"
-  hl "$kb_hashfile has no key block yet. SIGMON can add one: a small function, releasepubkeys, holding your public key in a"
+  if [ "$p_import" = "1" ] || [ "$kb_beside" = "1" ]; then
+    hl "Your old keys and the code that uses them stay as they are. SIGMON adds a key block of its own beside them, the only one"
+    hl "it ever writes to: a small function, releasepubkeys, holding your public key(s) in a"
+  else hl "$kb_hashfile has no key block yet. SIGMON can add one: a small function, releasepubkeys, holding your public key in a"; fi
   hl "block named $name. It goes at line $L, before the first function, so it is defined before any of your code runs:"
   echo ""
   showspot "$f" "$L" "$(grep -c '' "$work/kbcode.sh")"
@@ -2576,7 +2732,12 @@ insertkeyblock() {
   case "$a" in
     [Yy]) echo ""
           insertcode "$f" "$L" "$work/kbcode.sh" || return 1
-          p_keyblock="$name"; saveproject ;;
+          p_keyblock="$name"; saveproject
+          if [ "$kb_beside" = "1" ] && [ -z "$p_import" ]; then
+            echo ""
+            say note "The copies your users have now check updates with your script's own code, so they refuse a release signed only by SIGMON."
+            say info "Import (i on the main menu) keeps them updating: SIGMON then signs a few releases both ways."
+          fi ;;
     [Nn]) p_keyblock="-"; saveproject
           say info "No key block for $p_name. Step 5 adds one later if you change your mind." ;;
     *) return 2 ;;
@@ -2626,7 +2787,7 @@ fstep6() {
     [Yy]) echo ""
           insertcode "$f" "$L" "$work/chkcode.sh" || return 1
           p_checkcode=""; saveproject
-          callexample ;;
+          [ "$im_ctx" = "1" ] || callexample ;;
     [Nn]) p_checkcode="skip"; saveproject
           say info "No update check added. Step 6 adds it later if you change your mind." ;;
     *) return 2 ;;
@@ -2755,6 +2916,7 @@ vflow() {
       last="$fs_stop"
       flowstep "$fs_stop"
       rc=$?
+      [ "$im_go" = "1" ] && { pausekey; vimport; return 0; }
       [ "$rc" -eq 2 ] && return 0
       if [ "$rc" -ne 0 ]; then flowagain "$fs_stop" || return 0; last=""; continue; fi
       pausekey
@@ -2770,6 +2932,7 @@ vflow() {
     case "$sel" in
       "") echo ""; flowstep 7; pausekey; return 0 ;;
       [1-6]) last=""; flowstep "$sel" revisit; rc=$?
+             [ "$im_go" = "1" ] && { pausekey; vimport; return 0; }
              [ "$rc" -eq 2 ] && continue
              pausekey ;;
       [Ee]) return 0 ;;
@@ -2937,6 +3100,1588 @@ vmethodswitch() {
   done
 }
 
+# ===== Moving a script that is already signed to SIGMON =====
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# ktype $1=public key file sets kt to its type in words, for any key openssl reads, and ktm to SIGMON's name for it (empty for a type it can't sign with)
+
+ktype() {
+  local l
+  ktm="$(mofkey "$1")"
+  if [ -n "$ktm" ]; then mnames "$ktm"; kt="$ms"; return 0; fi
+  l="$(ossl pkey -pubin -in "$1" -text -noout 2>/dev/null | head -n 1 | tr -d '\r')"
+  case "$l" in
+    ED25519*) kt="Ed25519" ;;
+    ED448*) kt="Ed448" ;;
+    '') kt="unreadable key"; return 1 ;;
+    *) kt="another type" ;;
+  esac
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# anykeys $1=file prints every public key in it, also one that starts or ends inside quotes
+
+anykeys() {
+  awk '{ sub(/\r$/, "") }
+    $0 == "-----BEGIN PUBLIC KEY-----" { p = 1; print; next }
+    !p && (i = index($0, "-----BEGIN PUBLIC KEY-----")) { p = 1; print "-----BEGIN PUBLIC KEY-----"; next }
+    p { sub(/^[ \t]+/, ""); if (j = index($0, "-----END PUBLIC KEY-----")) { print substr($0, 1, j + 23); p = 0 } else print }' "$1" 2>/dev/null
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# hasowncheck $1=file succeeds when the script checks signatures with code of its own (not SIGMON's releasesigverify)
+
+hasowncheck() {
+  awk '/^releasesigverify\(\)|^relsigopenssl\(\)/ { s = 1 } s { if (/^}/) s = 0; next } /^[ \t]*#/ { next }
+    /(pkeyutl|dgst|rsautl|cms|smime|pkcs7)[ \t].*-verify/ || /(minisign|signify|usign)[ \t].*-V/ || /gpgv?[ \t].*--verify/ { f = 1; exit }
+    END { exit !f }' "$1" 2>/dev/null
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# oldcontent $1=file $2=what was signed $3=output writes it: file (the file), line or text (its SHA-256 as text, with or without a line break), digest (its bytes)
+
+oldcontent() {
+  local h
+  case "$2" in
+    file) cat "$1" > "$3"; return $? ;;
+    digest) ossl dgst -sha256 -binary -out "$3" "$1" >/dev/null 2>&1; return $? ;;
+  esac
+  h="$(ossl dgst -sha256 "$1" 2>/dev/null | tr -d '\r' | sed 's/.*= *//')"
+  [ "${#h}" -eq 64 ] || return 1
+  case "$2" in line) printf '%s\n' "$h" > "$3" ;; text) printf '%s' "$h" > "$3" ;; *) return 1 ;; esac
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# sigdecode $1=signature file $2=output decodes it and sets senc: raw, or b<line width>[n] for base64 (width 0 = one line, n = a line break at the end)
+
+sigdecode() {
+  local w=0
+  senc="raw"
+  if [ "$(tr -d 'A-Za-z0-9+/=\r\n' < "$1" | wc -c)" -eq 0 ]; then
+    tr -d '\r\n' < "$1" | ossl base64 -d -A > "$2" 2>/dev/null
+    if [ -s "$2" ]; then
+      [ "$(grep -c '' "$1")" -gt 1 ] && w="$(head -n 1 "$1" | tr -d '\r\n' | wc -c | tr -d ' ')"
+      senc="b$w"
+      [ "$(tail -c 1 "$1" | tr -d '\r\n' | wc -c)" -eq 0 ] && senc="${senc}n"
+      return 0
+    fi
+  fi
+  cat "$1" > "$2"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# sigtry $1=public key $2=signed content $3=signature succeeds when they match, setting smode to how: raw, sha256/384/512, or pss256/384/512
+
+sigtry() {
+  local t h
+  t="$(ossl pkey -pubin -in "$1" -text -noout 2>/dev/null | tr -d '\r')"
+  case "$t" in
+    '') return 1 ;;
+    ED25519*|ED448*|ML-DSA*|SLH-DSA*)
+      ossl pkeyutl -verify -pubin -inkey "$1" -rawin -in "$2" -sigfile "$3" >/dev/null 2>&1 || return 1
+      smode="raw"; return 0 ;;
+  esac
+  for h in 256 384 512; do
+    ossl dgst -"sha$h" -verify "$1" -signature "$3" "$2" >/dev/null 2>&1 && { smode="sha$h"; return 0; }
+    case "$t" in *Modulus*)
+      ossl dgst -"sha$h" -verify "$1" -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:digest -signature "$3" "$2" >/dev/null 2>&1 && { smode="pss$h"; return 0; } ;;
+    esac
+  done
+  return 1
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# learnsigs $1=file name $2=folder of a published copy works out how each signature file beside it was made; adds to ls_recs (file|suffix|fingerprint|how|encoding|what|type), ls_unk and ls_n
+
+learnsigs() {
+  local f="$2/$1" s sfx d i c cnt fp hit k
+  [ -f "$f" ] || return 1
+  mkwork
+  d="$work/ls.$$"; rm -rf "$d"; mkdir -p "$d"
+  { for k in $p_files; do [ -f "$2/$k" ] && anykeys "$2/$k"; done; for k in "$keydir"/old/*.pub "$2"/*.pub; do [ -f "$k" ] && tr -d '\r' < "$k"; done; } > "$d/all"
+  cnt="$(splitkeys "$d" < "$d/all")"
+  for c in file line text digest; do oldcontent "$f" "$c" "$d/c.$c"; done
+  for s in "$f".*; do
+    [ -f "$s" ] || continue
+    sfx="${s#"$f"}"
+    case "$sfx" in *[!A-Za-z0-9._-]*|*.bak|*.orig|*.old|*.tmp|*.new|*.txt|*.md5|*.sha1|*.sha256|*.sha512|*.pub|*.pem|*.key|*.sh) continue ;; esac
+    i="$(wc -c < "$s")"; [ "$i" -gt 0 ] && [ "$i" -le 80000 ] || continue
+    ls_n=$((ls_n + 1)); hit=""
+    sigdecode "$s" "$d/sig"
+    for c in file line text digest; do
+      i=1
+      while [ "$i" -le "$cnt" ]; do
+        if sigtry "$d/k$i" "$d/c.$c" "$d/sig"; then
+          ktype "$d/k$i"; fp="$(pubfingerprint "$d/k$i")"
+          hit="$1|$sfx|$fp|$smode|$senc|$c|$(printf '%s' "$kt" | tr ' ' '_')"
+          cp "$d/k$i" "$work/oldpub.$(printf '%.16s' "$fp")"
+          break 2
+        fi
+        i=$((i + 1))
+      done
+    done
+    if [ -n "$hit" ]; then ls_recs="${ls_recs:+$ls_recs }$hit"; else ls_unk="${ls_unk:+$ls_unk }$1$sfx"; fi
+  done
+  rm -rf "$d"
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# oldrec $1=record splits it into or_file, or_sfx, or_fp, or_mode, or_enc, or_what and or_type, and sets or_key and or_pub to SIGMON's copy of the old key
+
+oldrec() {
+  local IFS='|'
+  set -- $1
+  or_file="$1"; or_sfx="$2"; or_fp="$3"; or_mode="$4"; or_enc="$5"; or_what="$6"; or_type="$7"
+  IFS=' '
+  or_key="$keydir/old/$or_type-$(printf '%.16s' "$or_fp").key"; or_pub="${or_key%.key}.pub"
+  or_type="$(printf '%s' "$or_type" | tr '_' ' ')"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# oldsigdesc sets osd to the loaded project's old signatures in words: each kind once (.sig (Ed25519), .sig2 (SLH-DSA-SHA2-128s))
+
+oldsigdesc() {
+  local r
+  osd=""
+  for r in $p_oldsigs; do
+    oldrec "$r"
+    case ", $osd, " in *", $or_sfx ($or_type), "*) ;; *) osd="${osd:+$osd, }$or_sfx ($or_type)" ;; esac
+  done
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# oldkeysmissing sets okm to the old keys (their records, one per key) the loaded project needs and SIGMON has no copy of
+
+oldkeysmissing() {
+  local r seen=" "
+  okm=""
+  for r in $p_oldsigs; do
+    oldrec "$r"
+    case "$seen" in *" $or_fp "*) continue ;; esac
+    seen="$seen$or_fp "
+    [ -f "$or_key" ] && [ -f "$or_pub" ] || okm="${okm:+$okm }$r"
+  done
+  [ -z "$okm" ]
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# storeoldkey $1=private key file $2=its passphrase (or the new one, for a key with none) $3=public key file [$4=the one it has now, if another] puts an encrypted copy into the key folder's old folder
+
+storeoldkey() {
+  local t="$work/okcopy"
+  rm -f "$t"; (umask 077; cat "$1" > "$t")
+  if ! rewrapkey "$t" "$2" "$3" "${4-$2}"; then rm -f "$t"; say fail "The encrypted copy of ${1##*/} could not be made."; return 1; fi
+  mkdir -p "$keydir/old" && chmod 700 "$keydir/old" 2>/dev/null
+  if ! cp "$t" "$or_key" || ! cmp -s "$t" "$or_key" || ! cp "$3" "$or_pub"; then
+    rm -f "$t" "$or_key" "$or_pub"; say fail "Could not write $or_key."; return 1
+  fi
+  rm -f "$t"; chmod 600 "$or_key" 2>/dev/null
+  passkeep "$or_fp" "$2" "$or_type"
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importoldkeys asks where the old private keys are, finds the ones the releases are signed with whatever their names, and keeps encrypted copies
+
+importoldkeys() {
+  local v list f p pw="" newpw="" q fp r n=0 tries none
+  oldkeysmissing && { say ok "SIGMON has a copy of every old key it needs."; return 0; }
+  if [ "$im_own" = "1" ]; then hl "SIGMON needs the private key(s) you sign with today, to sign with from now on:"; else
+    hl "Copies your users have now accept an update only with the old signatures, so SIGMON has to make those for a few more"
+    hl "releases. For that it needs the private key(s) you sign with today:"
+  fi
+  echo ""
+  for r in $okm; do oldrec "$r"; printf "    %-20s %.16s...  makes %s\n" "$or_type" "$or_fp" "$or_file$or_sfx"; done | { if [ "$im_own" = "1" ]; then sed 's/  makes /  signs /'; else cat; fi; }
+  echo ""
+  hl "Type the folder they are in, or one key file. Their names don't matter: SIGMON finds the right ones by the public key"
+  hl "inside. It only reads your files, and keeps an encrypted copy of each key in its own key folder."
+  blank
+  printf "  Folder or file with your old private keys (Enter to stop): "
+  read -r v || return 2
+  v="${v#\"}"; v="${v%\"}"
+  [ -n "$v" ] || return 2
+  v="$(normpath "$v")"
+  case "$v" in [A-Za-z]:*'\'*) winpathfail "$v"; return 1 ;; esac
+  [ -e "$v" ] || { say fail "$v not found."; return 1; }
+  mkwork
+  if [ -d "$v" ]; then grep -l -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' "$v"/* 2>/dev/null > "$work/okl"; else printf '%s\n' "$v" > "$work/okl"; fi
+  [ -s "$work/okl" ] || { say fail "No private key files (PEM text) in $v."; return 1; }
+  echo ""
+  exec 3< "$work/okl"
+  while IFS= read -r f <&3; do
+    p="$work/okpub"; rm -f "$p"; none="has no passphrase"
+    if grep -q 'BEGIN OPENSSH PRIVATE KEY' "$f"; then say info "${f##*/}: an SSH key file, which openssl can't read; skipped."; continue; fi
+    if grep -q 'ENCRYPTED' "$f"; then
+      q=""
+      if [ -f "${f%.key}.pub" ] && [ "$f" != "${f%.key}" ]; then
+        fp="$(pubfingerprint "${f%.key}.pub")"
+        [ -n "$fp" ] && case " $okm" in *"|$fp|"*) ;; *) continue ;; esac
+      fi
+      [ -n "$pw" ] && printf '%s\n' "$pw" | ossl pkey -in "$f" -passin stdin -noout >/dev/null 2>&1 && q="$pw"
+      tries=0
+      [ -z "$q" ] && printf '\n' | ossl pkey -in "$f" -passin stdin -noout >/dev/null 2>&1 && none="opens with a blank passphrase"
+      while [ -z "$q" ] && [ "$none" = "has no passphrase" ] && [ "$tries" -lt 3 ]; do
+        readsecret q "  Passphrase for ${f##*/} (Enter skips this file): " || q=""
+        [ -n "$q" ] || break
+        printf '%s\n' "$q" | ossl pkey -in "$f" -passin stdin -noout >/dev/null 2>&1 || { say fail "That passphrase does not open it."; q=""; tries=$((tries + 1)); }
+      done
+      [ -n "$q" ] || [ "$none" != "has no passphrase" ] || { say info "${f##*/}: skipped."; continue; }
+      [ -n "$q" ] && pw="$q"
+      printf '%s\n' "$q" | ossl pkey -in "$f" -passin stdin -pubout 2>/dev/null | tr -d '\r' > "$p"
+    else
+      q=""
+      ossl pkey -in "$f" -pubout </dev/null 2>/dev/null | tr -d '\r' > "$p"
+    fi
+    [ -s "$p" ] || { say info "${f##*/}: openssl can't read it; skipped."; continue; }
+    fp="$(pubfingerprint "$p")"; ktype "$p"
+    case " $okm" in *"|$fp|"*) ;; *)
+      case " $p_oldsigs" in *"|$fp|"*) say info "${f##*/}: $kt, one of your release keys; SIGMON has its copy already."; continue ;; esac
+      say info "${f##*/}: $kt, not a key your last release was signed with; left out."; continue ;; esac
+    for r in $okm; do oldrec "$r"; [ "$or_fp" = "$fp" ] && break; done
+    if [ -z "$q" ]; then
+      if [ -z "$newpw" ]; then
+        hl "${f##*/} $none: anyone who gets the file can sign as you. Choose one for SIGMON's copy of it."
+        hl "Your own file is not changed, and goes on working without one."
+        while true; do
+          readsecret newpw "  New passphrase (12+ characters recommended): " || { exec 3<&-; return 2; }
+          [ "${#newpw}" -lt 8 ] && { say fail "Use at least 8 characters."; continue; }
+          readsecret q "  Type it again: " || { exec 3<&-; return 2; }
+          [ "$q" = "$newpw" ] && break
+          say fail "The two entries differ."
+        done
+      fi
+      q="$newpw"
+    fi
+    if [ "$none" = "has no passphrase" ]; then storeoldkey "$f" "$q" "$p"; else storeoldkey "$f" "$q" "$p" ""; fi || { exec 3<&-; return 1; }
+    n=$((n + 1))
+    say ok "${f##*/}: your $or_type key; SIGMON has an encrypted copy now."
+  done
+  exec 3<&-
+  if oldkeysmissing; then
+    [ -n "$newpw" ] && say info "SIGMON's copy of every old key without a passphrase has the one you just chose. Your own files are unchanged."
+    return 0
+  fi
+  for r in $okm; do oldrec "$r"; say fail "No file there holds the private key of $or_type $(printf '%.16s' "$or_fp")..., which makes $or_file$or_sfx."; done
+  hl "If a key is lost for good, no copy out there can accept another update by itself: sign with SIGMON as an ordinary project"
+  hl "(cancel the move), and ask your users to install that release by hand once."
+  return 1
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# unlockolds asks for the passphrases of the loaded project's old keys, first trying the ones already typed in this run
+
+unlockolds() {
+  local r m v seen=" "
+  for r in $p_oldsigs; do
+    oldrec "$r"
+    case "$seen" in *" $or_fp "*) continue ;; esac
+    seen="$seen$or_fp "
+    v="oldpass_$(printf '%.16s' "$or_fp")"
+    eval "m=\${$v:-}"
+    [ -n "$m" ] && continue
+    for m in $methodlist $oldpassvars; do
+      case "$m" in oldpass_*) ;; *) m="signpass_$m" ;; esac
+      eval "m=\${$m:-}"
+      if [ -n "$m" ] && printf '%s\n' "$m" | ossl pkey -in "$or_key" -passin stdin -noout >/dev/null 2>&1; then eval "$v=\$m"; break; fi
+    done
+    eval "m=\${$v:-}"
+    [ -n "$m" ] && { oldpassvars="$oldpassvars $v"; continue; }
+    echo ""
+    unlockfile "$v" "$or_key" "$or_fp" "old $or_type" || return 1
+    oldpassvars="$oldpassvars $v"
+  done
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# makeoldsigs $1=signed file in the release folder $2=its name makes the old signature files for it, and checks each with the old public key
+
+makeoldsigs() {
+  local r p d b w
+  mkwork
+  d="$work/os.$$"; rm -rf "$d"; mkdir -p "$d"
+  for r in $p_oldsigs; do
+    oldrec "$r"
+    [ "$or_file" = "$2" ] || continue
+    eval "p=\${oldpass_$(printf '%.16s' "$or_fp"):-}"
+    oldcontent "$1" "$or_what" "$d/c"
+    case "$or_mode" in
+      raw) printf '%s\n' "$p" | ossl pkeyutl -sign -inkey "$or_key" -passin stdin -rawin -in "$d/c" -out "$d/s" >/dev/null 2>&1 ;;
+      sha*) printf '%s\n' "$p" | ossl dgst -"$or_mode" -sign "$or_key" -passin stdin -out "$d/s" "$d/c" >/dev/null 2>&1 ;;
+      pss*) printf '%s\n' "$p" | ossl dgst -"sha${or_mode#pss}" -sign "$or_key" -passin stdin -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:digest -out "$d/s" "$d/c" >/dev/null 2>&1 ;;
+    esac
+    if [ "$or_enc" = "raw" ]; then cat "$d/s" > "$d/e" 2>/dev/null
+    else
+      w="${or_enc#b}"; w="${w%n}"
+      b="$(ossl base64 -A -in "$d/s" 2>/dev/null | tr -d '\r\n')"
+      [ "$w" = "0" ] || b="$(printf '%s\n' "$b" | awk -v w="$w" '{ while (length($0) > w) { print substr($0, 1, w); $0 = substr($0, w + 1) } print }')"
+      case "$or_enc" in *n) printf '%s\n' "$b" > "$d/e" ;; *) printf '%s' "$b" > "$d/e" ;; esac
+    fi
+    if ! sigdecode "$d/e" "$d/s2" || [ "$senc" != "$or_enc" ] || ! sigtry "$or_pub" "$d/c" "$d/s2" || [ "$smode" != "$or_mode" ]; then
+      say fail "$2$or_sfx: the old $or_type signature could not be made. Copies of your last release would refuse this file."
+      rm -rf "$d"; return 1
+    fi
+    if ! cp "$d/e" "$1$or_sfx" || ! cmp -s "$d/e" "$1$or_sfx"; then say fail "$2$or_sfx: could not be written beside the signed copy."; rm -rf "$d"; return 1; fi
+    say ok "$2$or_sfx: old $or_type signature made, and checked the way copies of your last release check it"
+  done
+  rm -rf "$d"
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# runaftersign $1=file name runs the project's after-signing command in the release folder; it must succeed and leave the signed file as it is
+
+runaftersign() {
+  local c rc
+  [ -n "$p_aftersign" ] || return 0
+  c="$(cksum < "$p_releasedir/$1")"
+  say info "Running your after-signing command on $1:"
+  (cd "$p_releasedir" && sh -c "$p_aftersign" sigmon "$1")
+  rc=$?
+  if [ "$rc" -ne 0 ]; then say fail "$1: your after-signing command failed (exit $rc)."; return 1; fi
+  if [ "$(cksum < "$p_releasedir/$1")" != "$c" ]; then say fail "$1: your after-signing command changed the signed file, so SIGMON's signature no longer matches it."; return 1; fi
+  say ok "$1: after-signing command finished"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# askaftersign asks for the project's after-signing command
+
+askaftersign() {
+  local v
+  echo ""
+  hl "Optional: a command SIGMON runs on each file right after signing it, such as a script of your own that makes another"
+  hl "signature or a checksum file. It runs in the release folder, and \"\$1\" is the file's name. For example:"
+  printf "      %s\n" 'sh /c/Users/you/make-old-signatures.sh "$1"'
+  hl "If it fails or changes the signed file, SIGMON says so and the release doesn't pass."
+  blank
+  if [ -n "$p_aftersign" ]; then printf "  After-signing command [%s] (Enter keeps it, - removes it): " "$p_aftersign"; else printf "  After-signing command (Enter for none): "; fi
+  read -r v || v=""
+  if [ "$v" = "-" ]; then p_aftersign=""; elif [ -n "$v" ]; then p_aftersign="$v"; fi
+  saveproject
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# upawk is awk code for updatecode: it finds how a script checks its old signatures (V functions that check, C calls of releasesigverify, F check functions SIGMON can switch, A their arguments, D and E lines that need a signature file, B T M what to change by hand, W variables the old check sets, R other uses)
+
+eithermark="# SIGMON: either signature will do until the handover is finished"
+upawk='
+  function hasref(s,   i, p, r, c) {
+    for (i = 1; i <= ns; i++) {
+      r = s
+      while ((p = index(r, sf[i])) > 0) { c = substr(r, p + length(sf[i]), 1); if (c !~ /[A-Za-z0-9_.]/) return 1; r = substr(r, p + 1) }
+    }
+    r = s
+    while (match(r, /[$][{]?[A-Za-z_][A-Za-z0-9_]*/)) { c = substr(r, RSTART + 1, RLENGTH - 1); sub(/^[{]/, "", c); if (((cf SUBSEP c) in sv) || (("" SUBSEP c) in sv)) return 1; r = substr(r, RSTART + RLENGTH) }
+    return 0
+  }
+  function callat(s, f,   p, off, a, b) {
+    off = 0
+    while ((p = index(substr(s, off + 1), f)) > 0) {
+      p += off; a = (p > 1) ? substr(s, p - 1, 1) : " "; b = substr(s, p + length(f), 1)
+      if (a !~ /[A-Za-z0-9_$.\/"-]/ && (b == "" || b ~ /[ \t;&|)]/)) {
+        pre = substr(s, 1, p - 1); sub(/[ \t]+$/, "", pre)
+        if (pre == "" || pre ~ /[;&|(){!]$/ || pre ~ /(^|[ \t;])(if|elif|while|until|then|else|do)$/) return p
+      }
+      off = p
+    }
+    return 0
+  }
+  function words(s, p,   i, c, qq, w, n, pe) {
+    n = 0; w = ""; qq = ""; wbad = 0; split("", wd); wend = p - 1; pe = p - 1
+    for (i = p; i <= length(s); i++) {
+      c = substr(s, i, 1)
+      if (qq == q) { w = w c; wend = i; if (c == q) qq = ""; continue }
+      if (qq != "") {
+        w = w c; wend = i
+        if (c == "\\") { i++; w = w substr(s, i, 1); wend = i } else if (c == qq) qq = ""
+        else if (c == "`" || (c == "$" && substr(s, i + 1, 1) == "(")) wbad = 1
+        continue
+      }
+      if (c == "\\") { if (i == length(s)) wbad = 1; w = w c substr(s, i + 1, 1); i++; wend = i; continue }
+      if (c == q || c == "\"") { qq = c; w = w c; wend = i; continue }
+      if (c ~ /[;&|)<>]/ || (c == "#" && w == "")) { if (c ~ /[<>]/ && w ~ /^[0-9]$/) { w = ""; wend = pe } break }
+      if (c == "`" || (c == "$" && substr(s, i + 1, 1) == "(")) wbad = 1
+      if (c == " " || c == "\t") { if (w != "") { wd[++n] = w; w = ""; pe = wend } continue }
+      w = w c; wend = i
+    }
+    if (w != "") wd[++n] = w
+    if (qq != "") wbad = 1
+    return n
+  }
+  function tainted(s, cf,   c) {
+    if (way != "own") return s ~ /[$][{]?[0-9@*]/
+    if (s ~ /[$][{]?[1-9@*]/) return 1
+    c = s; gsub(/"/, "", c); if ((cf SUBSEP c) in tp) return 1
+    while (match(s, /[$][{]?[A-Za-z_][A-Za-z0-9_]*/)) { c = substr(s, RSTART + 1, RLENGTH - 1); sub(/^[{]/, "", c); if ((cf SUBSEP c) in tv) return 1; s = substr(s, RSTART + RLENGTH) }
+    return 0
+  }
+  function dlcmd(s,   t, w) {
+    if (s ~ /(^|[;&|(!])[ \t]*((if|then|else|do)[ \t]+)?(![ \t]*)?"?[$][{]?[A-Za-z_]*([Cc][Uu][Rr][Ll]|[Ww][Gg][Ee][Tt])/) return 1
+    t = s
+    while (match(t, /[A-Za-z0-9_]*(curl|wget|etch|ownload)[A-Za-z0-9_]*/)) { w = substr(t, RSTART, RLENGTH); t = substr(t, RSTART + RLENGTH); if (callat(s, w)) return 1 }
+    return 0
+  }
+  function oldcall(s,   f) { if (callat(s, "releasesigverify")) return 1; for (f in V) if (callat(s, f)) return 1; for (f in conv) if (callat(s, f)) return 1; return 0 }
+  function out(i, s) { printf "%s\n", s > (d "/n" i); close(d "/n" i) }
+  function cond(i, s,   a, j, c, qq, dep, st, n, k, t, ors, pv, neg) {
+    match(s, /^[ \t]*(if|elif|while|until)[ \t]+/); a = RLENGTH + 1
+    qq = ""; dep = 0; st = a; n = 0; ors = 0
+    for (j = a; j <= length(s) + 1; j++) {
+      c = substr(s, j, 1); pv = (j > 1) ? substr(s, j - 1, 1) : " "
+      if (c != "" && qq != "") { if (c == "\\" && qq != q) j++; else if (c == qq) qq = ""; continue }
+      if (c == q || c == "\"") { qq = c; continue }
+      if (c == "(" || (c == "{" && pv ~ /[ \t]/)) dep++
+      if (c == ")" || (c == "}" && pv ~ /[ \t;]/)) dep--
+      if (dep > 0 && c != "") continue
+      if (c == "" || c == ";") { n++; sa[n] = st; se[n] = j - 1; break }
+      if (c == "&" && substr(s, j + 1, 1) == "&") { n++; sa[n] = st; se[n] = j - 1; j++; st = j + 1 }
+      if (c == "|" && substr(s, j + 1, 1) == "|") { ors = 1; j++ }
+    }
+    for (k = 1; k <= n; k++) {
+      while (substr(s, sa[k], 1) ~ /[ \t]/) sa[k]++
+      while (se[k] > sa[k] && substr(s, se[k], 1) ~ /[ \t]/) se[k]--
+      t = substr(s, sa[k], se[k] - sa[k] + 1)
+      if (!hasref(t) || t ~ /[|][|][ \t]*(true|:)/ || oldcall(t) || (t ~ /^!?[ \t]*(\[|test[ \t])/ && t !~ /[ \t]-[sferL][ \t]/)) continue
+      if (!ors && (n > 1 || (t !~ /^!?[ \t]*(\[|test[ \t])/ && t ~ /curl|wget|http|etch|ownload|[Gg]et|GET/))) {
+        neg = ""; if (match(t, /^![ \t]*/)) { neg = "! "; t = substr(t, RLENGTH + 1) }
+        out(i, substr(s, 1, sa[k] - 1) neg "{ " t " || true; }" substr(s, se[k] + 1)); return "D"
+      }
+      if (n > 1 || t !~ /^(\[|test[ \t])/ || t ~ /![ \t]*-[a-z]/) return "B"
+    }
+    return "R"
+  }
+  /^#-----BEGIN [A-Za-z0-9 -]*SIGNATURE-----/ { over = 1 }
+  !over { L = NR; l[NR] = $0; sub(/\r$/, "", l[NR]) }
+  END {
+    ns = split(sfx, sf, " "); own["releasepubkeys"]; own["releasesigverify"]; own["relsigopenssl"]
+    cur = ""; po = ""; grp = 0
+    for (i = 1; i <= L; i++) {
+      t = l[i]; cm[i] = (t ~ /^[ \t]*(#|$)/)
+      if (match(t, /^[A-Za-z_][A-Za-z0-9_]*[ \t]*\([ \t]*\)/) || match(t, /^function[ \t]+[A-Za-z_][A-Za-z0-9_]*/)) {
+        nm = substr(t, 1, RLENGTH); sub(/^function[ \t]+/, "", nm); sub(/[ \t]*\(.*/, "", nm)
+        if (!(nm in fs)) { if (cur != "") po = cur; fs[nm] = i; cur = nm; fn[i] = nm; if (t ~ /[{].*[}][ \t]*(#.*)?$/) { fe[nm] = i; cur = "" } continue }
+      }
+      fn[i] = cur
+      if (cur == "" && t ~ /^[{]/ && t !~ /[}][ \t]*$/) grp++
+      if (t ~ /^}/) {
+        if (cur != "") { fe[cur] = i; cur = "" }
+        else if (grp > 0) grp--
+        else if (po != "") { fe[po] = i; for (j = fs[po]; j <= i; j++) if (fn[j] == "") fn[j] = po; po = "" }
+      }
+    }
+    for (k = 1; k <= 2; k++) for (i = 1; i <= L; i++) {
+      cf = fn[i]; if (cm[i] || cf == "" || (cf in own)) continue
+      if (k == 1 && !(cf in dl) && dlcmd(l[i])) dl[cf]
+      if (way != "own") continue
+      r = l[i]
+      while (match(r, /[A-Za-z_][A-Za-z0-9_]*=/)) {
+        nm = substr(r, RSTART, RLENGTH - 1); r = substr(r, RSTART + RLENGTH); v = r
+        if (v !~ /^"?([$][(]|`)/) { if (substr(v, 1, 1) == "\"") { v = substr(v, 2); sub(/".*/, "", v) } else sub(/[ \t;].*/, "", v) }
+        if (tainted(v, cf)) tv[cf, nm]
+      }
+      n = split(l[i], w, /[ \t;&|()]+/); g = 0
+      for (j = 1; j <= n; j++) if (tainted(w[j], cf)) { g = 1; break }
+      if (g) for (j = 1; j <= n; j++) {
+        c = ""
+        if (w[j] ~ /^[0-9]*>>?$/ || w[j] ~ /^-(o|out)$/) c = w[j + 1]
+        else if (w[j] ~ /^[0-9]*>>?[^&>]/) { c = w[j]; sub(/^[0-9]*>>?/, "", c) }
+        else if (w[j] ~ /^(cp|mv)$/) { c = w[n]; if (c == "") c = w[n - 1] }
+        gsub(/"/, "", c)
+        if (c == "" || c ~ /^\/dev\//) continue
+        tp[cf, c]
+        if (c ~ /^[$][{]?[A-Za-z_][A-Za-z0-9_]*[}]?$/) { gsub(/[${}]/, "", c); tv[cf, c] }
+      }
+    }
+    for (i = 1; i <= L; i++) if (!cm[i] && !(fn[i] in own) && callat(l[i], "releasesigverify")) { print "C|" i; if (fn[i] != "") conv[fn[i]] }
+    for (i = 1; i <= L; i++) {
+      if (cm[i] || (fn[i] in own)) continue
+      t = l[i]; cf = fn[i]
+      if (t ~ /(pkeyutl|dgst|rsautl|cms|smime|pkcs7)[ \t].*-verify/ || t ~ /(minisign|signify|usign)[ \t].*-V/ || t ~ /gpgv?[ \t].*--verify/) {
+        if (fn[i] == "") { print "M|" i "|"; continue }
+        if (fn[i] in conv) continue
+        if (!(fn[i] in V)) { V[fn[i]] = 1; todo[++nt] = fn[i] }
+        dir[fn[i]] = i
+      }
+      r = t
+      while (match(r, /[A-Za-z_][A-Za-z0-9_]*=/)) {
+        nm = substr(r, RSTART, RLENGTH - 1); r = substr(r, RSTART + RLENGTH); v = r
+        if (substr(v, 1, 1) == "\"") { v = substr(v, 2); sub(/".*/, "", v) } else sub(/[ \t;].*/, "", v)
+        for (k = 1; k <= ns; k++) if (length(v) >= length(sf[k]) && substr(v, length(v) - length(sf[k]) + 1) == sf[k]) sv[cf, nm]
+        for (k = 1; k <= ns; k++) if (index(v, sf[k] "}") == length(v) - length(sf[k]) && length(v) > length(sf[k])) sv[cf, nm]
+      }
+    }
+    for (x = 1; x <= nt; x++) {
+      f = todo[x]
+      for (i = 1; i <= L; i++) {
+        if (cm[i] || fn[i] == f || (fn[i] in own) || !index(l[i], f)) continue
+        p = callat(l[i], f); if (!p) continue
+        used[f] = 1; cf = fn[i]; n = words(l[i], p + length(f)); pos = 0; sg = 0; ca = 0
+        for (j = 1; j <= n; j++) {
+          if (tainted(wd[j], cf)) pos = 1
+          if (hasref(wd[j])) sg = 1
+          else if (way == "own" && (wd[j] ~ /^"?[$][{]?0[}"]*$/ || ((cf in dl) && wd[j] ~ /^"?[$][{]?[1-9]/))) { ca++; ci = j }
+          else if (match(wd[j], /^"?[$][{]?[A-Za-z_][A-Za-z0-9_]*/)) {
+            nm = substr(wd[j], 1, RLENGTH); gsub(/["${]/, "", nm)
+            if (tolower(nm) !~ /sig|ssl|key|pem|pub|cert|dir|work|hash|bin$/) { ca++; ci = j }
+          } else if (wd[j] ~ /^"?[~.]?\/[^ ]+$/ && tolower(wd[j]) !~ /openssl|\.(pub|pem|key|sha256|md5)"?$|\/$/) { ca++; ci = j }
+        }
+        if (way == "own" && (cf in dl)) pos = 0
+        if (pos && cf != "" && !(cf in V) && !(cf in conv)) { V[cf] = 1; todo[++nt] = cf }
+        if (way == "own" && !pos && !n) nv[f]
+        if ((sg || (way == "own" && n)) && !pos) {
+          if (!(f in ag)) { ag[f] = (ca == 1 && !wbad) ? ci : 0; an[f] = n; for (j = 1; j <= n; j++) aw[f, j] = wd[j] }
+          else if (ca != 1 || ag[f] != ci) ag[f] = 0
+          if (wbad || pre ~ /[$][(]$/) tx[f] = i
+        }
+      }
+    }
+    for (x = 1; x <= nt; x++) {
+      f = todo[x]; print "V|" f "|" fs[f] "|" (f in fe ? fe[f] : fs[f])
+      if ((f in ag) && !(f in tx) && (f in dl)) { nf++; print "T|" f "|" fs[f] "|dl" }
+      else if ((f in ag) && !(f in tx)) {
+        b = fs[f]; while (b < fe[f] && (cm[b] || l[b] !~ /[{]/)) b++
+        if (l[b] ~ /[{][ \t]*(#.*)?$/ || (b == fe[f] && l[b] ~ /[{][ \t]/)) { nf++; print "F|" f "|" ag[f] "|" b; if (!ag[f]) for (j = 1; j <= an[f]; j++) print "A|" f "|" j "|" aw[f, j] }
+        else tx[f] = fs[f]
+      }
+      if (f in tx) { nf++; print "T|" f "|" tx[f] }
+    }
+    for (x = 1; x <= nt; x++) {
+      f = todo[x]; split("", loc)
+      for (i = fs[f]; i <= fe[f]; i++) {
+        if (cm[i]) continue
+        t = l[i]; sub(/^[ \t]+/, "", t)
+        if (t ~ /^local[ \t]/) { gsub(/"[^"]*"/, "", t); n = split(t, w, /[ \t;]+/); for (j = 2; j <= n; j++) { sub(/=.*/, "", w[j]); loc[w[j]] } }
+        else if (match(t, /^[A-Za-z_][A-Za-z0-9_]*=/)) { nm = substr(t, 1, RLENGTH - 1); v = substr(t, RLENGTH + 1); sub(/[ \t;].*/, "", v); if (!(nm in loc)) { if (!(nm in gv)) gl[++ng] = nm; gv[nm] = gv[nm] " " v } }
+      }
+    }
+    for (x = 1; x <= ng; x++) {
+      nm = gl[x]; u = ""
+      for (i = 1; i <= L; i++) if (!cm[i] && !(fn[i] in V) && !(fn[i] in own) && l[i] ~ ("[$][{]?" nm "([^A-Za-z0-9_]|$)")) u = u " " i
+      if (u != "") print "W|" nm "|" (gv[nm] ~ /^( [01])+$/ ? "flag" : "text") "|" substr(u, 2)
+    }
+    for (more = 1; more;) {
+      more = 0
+      for (x = 1; x <= nt; x++) {
+        f = todo[x]; if (f in live) continue
+        for (i = 1; i <= L; i++) if (!cm[i] && fn[i] != f && !(fn[i] in conv) && (!(fn[i] in V) || (fn[i] in live)) && index(l[i], f) && callat(l[i], f)) { live[f]; more = 1; break }
+      }
+    }
+    if (way == "own") for (x = 1; x <= nt; x++) { f = todo[x]; if ((f in dir) && ((f in nv) || !(f in used)) && !(f in ag)) print "M|" dir[f] "|" f }
+    else if (!nf) for (x = 1; x <= nt; x++) { f = todo[x]; if ((f in dir) && ((f in live) || !used[f])) print "M|" dir[f] "|" f }
+    for (f in ag) up[f]
+    for (f in conv) up[f]
+    for (x = 1; x <= nt; x++) for (y = 1; y <= nt; y++) if (!(todo[y] in up)) for (i = fs[todo[y]]; i <= fe[todo[y]]; i++) if (!cm[i]) for (f in up) if (index(l[i], f) && callat(l[i], f)) { up[todo[y]]; break }
+    for (i = 1; i <= L; i++) if (!cm[i] && !(fn[i] in rel)) for (f in up) if (index(l[i], f) && callat(l[i], f)) { rel[fn[i]]; anyrel = 1; break }
+    for (i = 1; i <= L; i++) if (!cm[i] && (fn[i] in conv) && !(fn[i] in dead) && (index(l[i], "# SIGMON: the signature inside the file decides now") || l[i] ~ /^[ \t]*([A-Za-z_][^ \t]*\(\)[ \t]*[{][ \t]*)?releasesigverify[ \t].*;[ \t]*return([ \t]|;|$)/)) dead[fn[i]] = i
+    for (i = 1; i <= L; i++) {
+      cf = fn[i]
+      if (cm[i] || (cf in own) || (cf in V) || ((cf in conv) && (way == "own" || ((cf in dead) && i >= dead[cf]))) || !hasref(l[i])) continue
+      t = l[i]; r = "R"
+      if (anyrel && !(cf in rel) && !(cf in conv) && t !~ /curl|wget|http|etch|ownload/) continue
+      if (t ~ /^[ \t]*(if|elif|while|until)[ \t]/) r = cond(i, t)
+      else if (t ~ /[|][|]/ && t !~ /[|][|][ \t]*(true|:)([ \t;]|$)/ && !oldcall(t)) {
+        r = "B"; p = index(t, "||"); h = substr(t, 1, p - 1)
+        if (hasref(h) && h !~ /&&|;/ && (substr(t, p) ~ /^[|][|][ \t]*(return|exit|continue|break)([ \t]+[0-9]+)?[ \t]*;?[ \t]*$/ || substr(t, p) ~ /^[|][|][ \t]*[{][ \t].*(return|exit|continue|break)([ \t]+[0-9]+)?;?[ \t]*[}][ \t]*;?[ \t]*$/)) { r = "E"; out(i, h "|| true") }
+      }
+      print r "|" i "|" cf
+    }
+  }
+'
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# updatecode reads how the project's script checks its updates (upawk): uc_state is done, todo or none, uc_n the changes SIGMON can offer, uc_hand the lines to change by hand
+
+updatecode() {
+  local f="$p_sourcedir/$kb_hashfile" sfx="" r
+  for r in $p_oldsigs; do oldrec "$r"; [ "$or_file" = "$kb_hashfile" ] && sfx="$sfx $or_sfx"; done
+  [ -n "$1" ] && f="$1"
+  mkwork
+  uc_d="$work/uc"; rm -rf "$uc_d"; mkdir -p "$uc_d"
+  uc_state="none"; uc_n=0; uc_hand=0; uc_refs=""; uc_calls=0; uc_checks=""
+  [ -f "$f" ] || return 0
+  awk -v q="'" -v d="$uc_d" -v way="$p_importway" -v sfx="${sfx:-.sig .sig2 .asc .sign .minisig}" "$upawk" "$f" > "$uc_d/all" 2>/dev/null
+  : > "$uc_d/out"
+  while IFS='|' read -r k n x y; do
+    case "$k" in
+      D|E|B) r="$(sed -n "${n}p" "$f" | cksum | cut -d' ' -f1)"; case " $p_importkeep " in *" $r "*) continue ;; esac ;;
+      R) uc_refs="${uc_refs:+$uc_refs, }$n"; continue ;;
+      T) case " $p_importkeep " in *" $n "*) continue ;; esac ;;
+      M|F) case " $p_importkeep " in *" $x "*|*" $n "*) continue ;; esac ;;
+    esac
+    printf '%s|%s|%s|%s\n' "$k" "$n" "$x" "$y" >> "$uc_d/out"
+    case "$k" in
+      F|D|E) uc_n=$((uc_n + 1)) ;;
+      B|T|M) uc_hand=$((uc_hand + 1)) ;;
+      C) uc_calls=$((uc_calls + 1)) ;;
+      V) uc_checks="${uc_checks:+$uc_checks, }$n()" ;;
+    esac
+  done < "$uc_d/all"
+  if [ $((uc_n + uc_hand)) -gt 0 ]; then uc_state="todo"
+  elif [ "$uc_calls" -gt 0 ]; then uc_state="done"
+  elif [ -n "$uc_checks" ]; then uc_state="todo"; fi
+  [ "$uc_state" != "done" ] && [ "$p_importok" = "1" ] && uc_state="done"
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# changeline $1=script $2=line $3=file with the text to put there [$4=add: after that line, else instead of it] changes one line, after a syntax check and one backup a run
+
+changeline() {
+  local s="$1" chk
+  crlfrefuse "$s" && return 1
+  awk -v L="$2" -v nf="$3" -v add="$4" '
+    function put(   c) { while ((getline c < nf) > 0) print c; close(nf) }
+    NR == L { if (add != "") print; put(); next } { print }' "$s" > "$work/chg.new"
+  chk="$(syntaxcmd "$s")"
+  if [ -n "$chk" ] && ! $chk "$work/chg.new" >/dev/null 2>&1; then say fail "With that change the script fails $chk; left as it was."; return 1; fi
+  [ -n "$uc_backup" ] || { backupsrc "$s" || return 1; uc_backup="$bkmsg"; say info "($bkmsg)"; }
+  cat "$work/chg.new" > "$s"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# decideline reads the line SIGMON added for a handover and prints it so that SIGMON's signature alone decides
+
+decideline() {
+  awk '{
+    s = $0; i = index(s, "# SIGMON: either"); if (i) s = substr(s, 1, i - 1) "# SIGMON: the signature inside the file decides now"
+    a = "[ $? -eq 0 ] && "; p = index(s, a); j = ""
+    if (p) { h = substr(s, 1, p - 1); t = substr(s, p + length(a)) }
+    else { p = index(s, "releasesigverify \"$"); q = index(substr(s, p), " && "); if (!p || !q) { print; next } h = substr(s, 1, p + q - 2); t = substr(s, p + q + 3); j = "; " }
+    if (substr(t, 1, 2) == "{ ") { e = index(t, "return 0; }"); print h j "set -- $?; " substr(t, 3, e - 3) "return \"$1\"" substr(t, e + 11) }
+    else print h j "return $?" substr(t, 9)
+  }'
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# shimcode $1=argument number of the file $2=output writes the line (or, with a web page, the few lines) that makes an old check function use SIGMON's signature
+
+shimcode() {
+  local f page="" pages=0 set="" k n x y c="  # SIGMON: the signature inside the file decides now, not the separate signature files" e=""
+  [ "$p_importway" = "own" ] && { c=""; e="  $eithermark"; }
+  for f in $p_files; do ftype "$f"; [ "$ft" = "html" ] && { page="$f"; pages=$((pages + 1)); }; done
+  while IFS='|' read -r k n x y; do
+    [ "$k" = "W" ] || continue
+    case "$x:$n" in
+      flag:*[Pp][Qq]*|flag:*[Qq][Uu][Aa][Nn][Tt]*) set="$set $n=\"\${relsigpq:-0}\";" ;;
+      text:*[Ee][Rr][Rr]*|text:*[Rr][Ee][Aa][Ss][Oo][Nn]*) set="$set $n=\"\$relsigerr\";" ;;
+    esac
+  done < "$uc_d/out"
+  {
+    if [ "$pages" -eq 0 ]; then
+      if [ -n "$e" ]; then
+        if [ -n "$set" ]; then printf '    releasesigverify "$%s" sh "" %s && {%s return 0; }%s\n' "$1" "$kb_hashfile" "$set" "$e"
+        else printf '    releasesigverify "$%s" sh "" %s && return 0%s\n' "$1" "$kb_hashfile" "$e"; fi
+      elif [ -n "$set" ]; then printf '    releasesigverify "$%s" sh "" %s; set -- $?;%s return "$1"%s\n' "$1" "$kb_hashfile" "$set" "$c"
+      else printf '    releasesigverify "$%s" sh "" %s; return $?%s\n' "$1" "$kb_hashfile" "$c"; fi
+    else
+      printf '    case "$%s" in%s\n' "$1" "$c"
+      for f in $p_files; do
+        ftype "$f"
+        [ "$ft" = "html" ] && printf '      *%s*) releasesigverify "$%s" asp "" %s ;;\n' "$f" "$1" "$f"
+      done
+      printf '      *%s*) releasesigverify "$%s" sh "" %s ;;\n' "$kb_hashfile" "$1" "$kb_hashfile"
+      [ "$pages" -eq 1 ] && page=" \"\" $page" || page=""
+      printf '      *) if head -n 1 "$%s" | grep -q "^#!"; then releasesigverify "$%s" sh "" %s; else releasesigverify "$%s" asp%s; fi ;;\n' "$1" "$1" "$kb_hashfile" "$1" "$page"
+      if [ -n "$e" ]; then
+        if [ -n "$set" ]; then printf '    esac;\n    [ $? -eq 0 ] && {%s return 0; }%s\n' "$set" "$e"; else printf '    esac;\n    [ $? -eq 0 ] && return 0%s\n' "$e"; fi
+      else printf '    esac;\n    set -- $?;%s return "$1"\n' "$set"; fi
+    fi
+  } > "$2"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# connectcode offers each change that makes the script's updates use SIGMON's signature: a line in its own check function, and lines that need a signature file
+
+connectcode() {
+  local f="$p_sourcedir/$kb_hashfile" item k n x y a i sig c v last=""
+  uc_backup=""
+  updatecode
+  if [ "$uc_state" != "done" ] && [ -n "$p_importkeep" ]; then p_importkeep=""; updatecode; fi
+  if [ "$p_importway" = "own" ]; then v="$kb_hashfile accepts an update with SIGMON's signature too, beside your own"; else v="$kb_hashfile checks its updates with SIGMON's signature, and needs no separate signature files"; fi
+  if [ "$uc_state" = "done" ]; then say ok "$v."; return 0; fi
+  if [ "$p_importway" = "own" ]; then okmsg="$v"; else okmsg="$kb_hashfile now checks${v#"$kb_hashfile checks"}"; fi
+  if [ "$uc_n" -gt 0 ] && [ "$p_importway" = "own" ]; then
+    hl "Your script checks its updates with code of its own. That code stays as it is: SIGMON adds one line at its start, so that a"
+    hl "file with SIGMON's signature is accepted too. Any other file goes on to your own check, as now."
+  elif [ "$uc_n" -gt 0 ]; then
+    hl "Your script already checks its updates, with code of its own. SIGMON doesn't replace that code: it changes the few lines"
+    hl "that decide, so the same code uses the signature inside the file from now on. The separate signature files may still be"
+    hl "downloaded, but nothing depends on them any more."
+  fi
+  while true; do
+    updatecode
+    [ -n "$last" ] && grep -q "^F|$last|" "$uc_d/out" && { say fail "The line didn't take in $last(). Add the check to it by hand."; return 1; }
+    last=""
+    item="$(grep '^[FDE]|' "$uc_d/out" | head -n 1)"
+    [ -n "$item" ] || break
+    IFS='|' read -r k n x y <<EOF
+$item
+EOF
+    echo ""
+    if [ "$k" = "F" ]; then
+      a="$x"
+      printf "  ${CWhite}%s${CClear}\n" "$n(), line $y: the function that checks a file"
+      if [ "$a" = "0" ]; then
+        hl "SIGMON can't tell which of its arguments is the file to check:"
+        grep "^A|$n|" "$uc_d/out" | while IFS='|' read -r i sig c v; do printf "    ${CGreen}(%s)${CClear} %s\n" "$c" "$v"; done
+        blank
+        printf "  Which one is the file (Enter: none of them, leave this function): "
+        read -r a || return 2
+        case "$a" in ''|*[!0-9]*|0) p_importkeep="${p_importkeep:+$p_importkeep }$n"; saveproject; continue ;; esac
+      fi
+      shimcode "$a" "$uc_d/new"
+      if [ "$p_importway" = "own" ]; then hl "SIGMON adds this at its start. Everything that calls it stays as it is, and so does your own check below it:"
+      else hl "SIGMON adds this at its start. Everything that calls it stays as it is, and your old code below it is no longer used:"; fi
+      echo ""
+      sed -n "${y}p" "$f" | cut -c1-120 | sed 's/^/        /'
+      if grep -q '[{][[:space:]]*\(#.*\)\{0,1\}$' <<EOF
+$(sed -n "${y}p" "$f")
+EOF
+      then c="add"; else
+        c=""
+        sed -n "${y}p" "$f" | awk -v nf="$uc_d/new" -v e="$([ "$p_importway" = "own" ] && printf '  %s' "$eithermark")" '{ c = ""; while ((getline l < nf) > 0) { sub(/^[ \t]+/, "", l); sub(/  # SIGMON:.*/, "", l); c = c (c == "" ? "" : " ") l } i = index($0, "{"); print substr($0, 1, i) " " c ";" substr($0, i + 1) e }' > "$uc_d/new1"
+        mv -f "$uc_d/new1" "$uc_d/new"
+      fi
+      sed 's/^    //' "$uc_d/new" | cut -c1-124 | while IFS= read -r v; do printf "    ${CGreen}+   %s${CClear}\n" "$v"; done
+      last="$n"
+    else
+      y="$n"; c=""
+      cp "$uc_d/n$n" "$uc_d/new"
+      printf "  ${CWhite}%s${CClear}\n" "Line $n${x:+, in $x()}: an update stops when a separate signature file can't be downloaded"
+      hl "Once you no longer publish those files, every update would fail here. SIGMON lets it go on without them:"
+      echo ""
+      printf "    ${CRed}-   %s${CClear}\n" "$(sed -n "${n}p" "$f" | sed 's/^[[:space:]]*//' | cut -c1-124)"
+      printf "    ${CGreen}+   %s${CClear}\n" "$(sed 's/^[[:space:]]*//' "$uc_d/new" | cut -c1-124)"
+    fi
+    blank
+    printf "  (y) Make this change   (k) Keep it as it is: it has nothing to do with checking updates   (e) Stop here: "
+    read -r a || return 2
+    case "$a" in
+      [Yy]) changeline "$f" "$y" "$uc_d/new" "$c" || return 1
+            if [ "$c" = "add" ]; then say ok "Line added after line $y."; else say ok "Line $y changed."; fi ;;
+      [Kk]) if [ "$k" = "F" ]; then v="$n"; else v="$(sed -n "${n}p" "$f" | cksum | cut -d' ' -f1)"; fi
+            p_importkeep="${p_importkeep:+$p_importkeep }$v"; saveproject ;;
+      *) return 2 ;;
+    esac
+  done
+  echo ""
+  if [ "$uc_hand" -gt 0 ]; then
+    say warn "These lines need a change by hand, since SIGMON can't tell what they should do:"
+    grep '^[BTM]|' "$uc_d/out" | head -n 15 | while IFS='|' read -r k n x y; do
+      case "$k" in
+        B) printf "        line %-6s %s\n" "$n" "$(sed -n "${n}p" "$f" | sed 's/^[[:space:]]*//' | cut -c1-110)"; ;;
+        T) if [ "$y" = "dl" ]; then printf "        line %-6s %s\n" "$x" "$n() downloads the file it checks, so SIGMON's line can't go at its start"
+           else printf "        line %-6s %s\n" "$x" "$n() gives its result as text, or doesn't start with name() {"; fi ;;
+        M) printf "        line %-6s %s\n" "$n" "checks a signature${x:+ in $x()}, but SIGMON can't see where the checked file comes from" ;;
+      esac
+    done
+    if [ "$p_importway" = "own" ]; then
+      hl "What they must do: install a download when releasesigverify returns 0, or else when your own check accepts it (keep that"
+      hl "until the handover is finished). Edit them, then come back here."
+    else
+      hl "What they must do: install a download only when releasesigverify returns 0, and not stop when a separate signature file"
+      hl "is missing. Edit them, then come back here."
+    fi
+    if [ "$p_importway" = "own" ]; then
+      echo ""
+      hl "In front of your own check, for example:"
+      echo ""
+      hl "       if releasesigverify \"\$newcopy\" sh \"\" $kb_hashfile || <your own check>; then <install it>; else <refuse it>; fi"
+      echo ""
+    else callexample; fi
+    if [ "$uc_calls" -eq 0 ]; then
+      echo ""
+      say info "$kb_hashfile doesn't call releasesigverify anywhere yet, so its update code can't use SIGMON's signature."
+      return 2
+    fi
+    blank
+    if [ "$p_importway" = "own" ]; then printf "  Do these lines accept an update with SIGMON's signature too, checked by you? (y = yes, Enter = I'll edit them): "
+    else printf "  Do these lines install an update without the separate signature files, checked by you? (y = yes, Enter = I'll edit them): "; fi
+    read -r a || return 2
+    case "$a" in [Yy]) p_importok="1"; saveproject; say ok "Noted: $kb_hashfile is taken as ready, by your word." ;; *) return 2 ;; esac
+    return 0
+  fi
+  updatecode
+  if [ "$uc_state" = "done" ]; then
+    say ok "$okmsg."
+    v="$(grep '^W|' "$uc_d/all" | cut -d'|' -f2 | tr '\n' ' ')"
+    [ -n "$v" ] && say info "Your old code also set: ${v% }. SIGMON's line sets the ones it understands; check the texts that use them."
+    return 0
+  fi
+  if [ -n "$uc_checks" ]; then
+    say warn "Your script's own code still decides about updates: $uc_checks."
+    if [ "$p_importway" = "own" ]; then
+      hl "Run this step again to let SIGMON add its line, or change it yourself so that an update is accepted as well when this"
+      hl "returns 0 (keep your own check beside it until the handover is finished):"
+    else
+      hl "Run this step again to let SIGMON switch it over, or change it yourself so that an update is installed only when this"
+      hl "returns 0:"
+    fi
+  else
+    hl "SIGMON found no place where your script checks a downloaded update. If it does download its own updates, install one only"
+    hl "when this returns 0:"
+  fi
+  callexample
+  blank
+  printf "  Does your script download its own updates? (n = no, nothing to do; Enter = yes, I'll add the check): "
+  read -r a || return 2
+  case "$a" in [Nn]) p_importok="1"; saveproject; say ok "Noted: nothing to connect."; return 0 ;; esac
+  return 2
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importnote $@=files just signed records a release signed both ways whose update code no longer needs the old signatures (its version, else the date)
+
+importnote() {
+  local v
+  [ "$p_import" = "1" ] || return 0
+  projfacts; kbpick; updatecode
+  case " $* " in *" $kb_hashfile "*) ;; *) return 0 ;; esac
+  [ "$uc_state" = "done" ] || return 0
+  v="$(fileversion "$p_sourcedir/$kb_hashfile")"
+  [ -n "$v" ] || v="$(date +%Y-%m-%d)"
+  case " $p_importsince " in *" $v "*) return 0 ;; esac
+  p_importsince="${p_importsince:+$p_importsince }$v"
+  saveproject
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# tail1 $@=words prints the last one
+
+tail1() {
+  [ "$#" -gt 0 ] || return 0
+  shift $(($# - 1))
+  printf '%s' "$1"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importcount sets im_n to the releases recorded by importnote
+
+importcount() {
+  set -- $p_importsince
+  im_n=$#
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importstate works out the seven steps of moving the loaded project to SIGMON (im1 ... im7: done, todo, wait or na) and im_next, the first one to do
+
+importstate() {
+  local i v
+  flowstate
+  updatecode
+  importcount
+  im1="done"
+  oldsigdesc
+  im2="todo"
+  if [ "$p_importway" = "own" ]; then im2="na"; elif [ -n "$p_oldsigs" ]; then oldkeysmissing && im2="done"; elif [ -n "$p_aftersign" ]; then im2="done"; fi
+  im3="todo"; [ "$fs_tag1" = "done" ] && im3="done"
+  im4="todo"; [ "$im3" = "done" ] || im4="wait"
+  if [ "$kb_exact" = "1" ] && [ "$kb_chk" != "0" ]; then pf "s$kb_chkfi" sup; schsup ",$pv," "$p_method" && im4="done"; fi
+  im5="wait"; if [ "$im4" = "done" ]; then im5="todo"; [ "$uc_state" = "done" ] && im5="done"; fi
+  im6="wait"; im7="wait"
+  if [ "$im5" = "done" ] && [ "$im2" != "todo" ]; then
+    if [ "$im_n" -ge "$oldkeyreleases" ]; then im6="done"; im7="todo"; else im6="todo"; fi
+  fi
+  im_next=""
+  for i in 2 3 4 5 6 7; do eval "v=\$im$i"; [ "$v" = "todo" ] && { im_next="$i"; break; }; done
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importrows prints the seven steps and what comes next
+
+importrows() {
+  local nx k v
+  mnames "$p_method"; k="$ms"
+  if [ "$p_importway" = "own" ]; then
+    msrow 1 "$im1" "Work out how your releases are signed now" "by your own tool"
+    msrow 2 "$im2" "Your old private keys" "they stay with your own tool"
+    msrow 3 "$im3" "Choose the new signing method and make its keys" "$([ "$im3" = done ] && echo "$k")"
+    msrow 4 "$im4" "Add SIGMON's keys and check beside your old ones" "$([ "$im4" = done ] && echo "$kb_name in $kb_file")"
+    msrow 5 "$im5" "Make your update code accept SIGMON's signature too" ""
+    msrow 6 "$im6" "Publish handover releases, signed with your own tool" "$im_n of $oldkeyreleases published"
+    msrow 7 "$im7" "Finish: SIGMON takes over the signing" ""
+    echo ""
+    case "$im_next" in
+      3) nx="choose how SIGMON will sign $p_name; it makes the keys" ;;
+      4) nx="add SIGMON's key block and check to $kb_hashfile. Your own keys and code stay in it" ;;
+      5) nx="let your update code accept SIGMON's signature too. SIGMON shows each change first" ;;
+      6) nx="sign $kb_hashfile with your own tool as you do now, publish it, and show SIGMON that copy"
+         [ "$im_n" -gt 0 ] && nx="do the same with your next version, or finish now with 7 if all of your users have $(tail1 $p_importsince)" ;;
+      7) nx="once your users have updated, let SIGMON take over the signing" ;;
+      *) nx="finish the steps above" ;;
+    esac
+    printf "  ${CYellow}Next:${CClear} %s.\n" "$nx"
+    return 0
+  fi
+  msrow 1 "$im1" "Work out how your releases are signed now" "$(printf '%.60s' "${osd:-your after-signing command makes the old signatures}")"
+  if [ -n "$p_oldsigs" ]; then msrow 2 "$im2" "Give SIGMON a copy of your old private keys" ""
+  else msrow 2 "$im2" "Name the command that makes your old signatures" "$(printf '%.60s' "$p_aftersign")"; fi
+  msrow 3 "$im3" "Choose the new signing method and make its keys" "$([ "$im3" = done ] && echo "$k")"
+  msrow 4 "$im4" "Add SIGMON's keys and check beside your old ones" "$([ "$im4" = done ] && echo "$kb_name in $kb_file")"
+  msrow 5 "$im5" "Make your update code use SIGMON's signature" ""
+  msrow 6 "$im6" "Sign and publish releases, signed both ways" "$im_n of $oldkeyreleases signed"
+  msrow 7 "$im7" "Finish: stop making the old signatures" ""
+  echo ""
+  case "$im_next" in
+    2) nx="show SIGMON your old private keys, so it can keep making the old signatures"
+       [ -n "$p_oldsigs" ] || nx="give the command that makes your old signatures; SIGMON runs it after signing" ;;
+    3) nx="choose how $p_name is signed from now on; SIGMON makes the keys" ;;
+    4) nx="add SIGMON's key block and check to $kb_hashfile. Your old keys and code stay in it" ;;
+    5) nx="connect your update code. SIGMON shows each change first" ;;
+    6) nx="sign a release and publish all of its files. Every copy out there accepts it, and checks the next one the new way"
+       [ "$im_n" -gt 0 ] && nx="publish the files of $(tail1 $p_importsince) if you haven't yet, and come back with your next version" ;;
+    7) nx="once your users have updated, stop making the old signatures" ;;
+    *) nx="finish the steps above" ;;
+  esac
+  printf "  ${CYellow}Next:${CClear} %s.\n" "$nx"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# vimport shows where moving the loaded project to SIGMON is, and does the next step
+
+vimport() {
+  local sel rc
+  im_go=0; im_ctx=1
+  while true; do
+    [ "$p_import" = "1" ] || { im_ctx=0; return 0; }
+    importstate
+    cls
+    heading "Moving $p_name to SIGMON"
+    if [ "$p_importway" = "own" ]; then
+      hl "Copies your users have now accept only your own signature. So first comes a handover: a release or two that you still sign"
+      hl "yourself, and that already hold SIGMON's keys and check. Copies made from those accept either signature, and then SIGMON"
+      hl "takes over. Nobody has to reinstall. You can stop at any step; SIGMON picks up where you left off."
+    else
+      hl "Copies your users have now accept only the old signatures. So for a few releases SIGMON signs both ways: the old one, which"
+      hl "they accept, and its own, which the new copies check from then on. Nobody has to reinstall. You can stop at any step; SIGMON"
+      hl "picks up where you left off."
+    fi
+    echo ""
+    importrows
+    echo ""
+    [ -n "$im_next" ] && printf "  ${CGreen}(Enter)${CClear} Do step %s now   " "$im_next"
+    printf "${CGreen}(2-7)${CClear} Go to a step   ${CGreen}(p)${CClear} The project's own seven steps   ${CGreen}(c)${CClear} Cancel the move   ${CGreen}(e)${CClear} Back\n"
+    blank
+    printf "  Select: "
+    read -r sel || { im_ctx=0; return 0; }
+    [ -z "$sel" ] && sel="$im_next"
+    echo ""
+    rc=0
+    case "$sel" in
+      2) if [ "$p_importway" = "own" ]; then say info "Nothing to do here: your own tool goes on using your old private keys, and SIGMON never needs them."
+         elif [ -z "$p_oldsigs" ]; then heading "The command that makes your old signatures"; askaftersign
+         else heading "Your old private keys"; importoldkeys; fi ;;
+      3) fstep1 ;;
+      4) if [ "$im3" != done ]; then say fail "Do step 3 first: the key block holds your new public key(s)."; else importcode; fi ;;
+      5) if [ "$im4" != done ]; then say fail "Do step 4 first: your update code calls the check SIGMON adds there."; else heading "Your update code"; connectcode; fi ;;
+      6) if [ "$p_importway" = "own" ]; then importhandover
+         elif [ "$im2" = todo ]; then say fail "Do step 2 first: without the old signatures your users' copies refuse the release."
+         else
+           [ "$im5" = done ] || say note "Your update code (step 5) isn't connected yet, so this release doesn't count towards the $oldkeyreleases."
+           fstep7
+         fi ;;
+      7) importfinish; rc=$? ; [ "$rc" -eq 9 ] && { im_ctx=0; pausekey; return 0; } ;;
+      [Pp]) im_ctx=0; vflow; im_ctx=1; loadproject "$p_name" || { im_ctx=0; return 0; }; continue ;;
+      [Cc]) importcancel; rc=$?; [ "$rc" -eq 9 ] && { im_ctx=0; pausekey; return 0; } ;;
+      [Ee]) im_ctx=0; return 0 ;;
+      *) say fail "Press Enter for the next step, or choose 2 to 7, p, c or e."; continue ;;
+    esac
+    pausekey
+  done
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importcode adds SIGMON's own key block and check to the script, beside the old keys
+
+importcode() {
+  if [ "$kb_exact" != "1" ]; then
+    heading "SIGMON's key block"
+    if [ -n "$kb_name" ]; then putkeysproject || return 1
+    else insertkeyblock || return 1; fi
+    flowstate
+    [ -n "$kb_name" ] || return 1
+  fi
+  p_checkcode=""
+  if [ "$kb_chk" = "0" ] || [ "$fs_tag6" != "done" ]; then fstep6; fi
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# retireold moves the project's old key copies to the retired folder, unless another project being moved still needs them
+
+retireold() {
+  local r recs="$p_oldsigs" me="$p_name" n d other seen=" "
+  d="$(date +%Y%m%d)"
+  other="$(projlistset; for n in $projlist; do [ "$n" = "$me" ] && continue; loadproject "$n" >/dev/null && [ "$p_import" = "1" ] && printf '%s ' "$p_oldsigs"; done)"
+  for r in $recs; do
+    oldrec "$r"
+    case "$seen" in *" $or_fp "*) continue ;; esac
+    seen="$seen$or_fp "
+    [ -f "$or_key" ] || continue
+    case "$other" in *"|$or_fp|"*) say info "SIGMON keeps its copy of your old $or_type key: another project still needs it."; continue ;; esac
+    mkdir -p "$keydir/retired"
+    n="$(basename "${or_key%.key}")"
+    mv -f "$or_key" "$keydir/retired/$n-$d.key" && mv -f "$or_pub" "$keydir/retired/$n-$d.pub" && say ok "Old $or_type key: SIGMON's copy moved to $keydir/retired. Your own file is where it was."
+    passforget "$or_fp"
+  done
+  rmdir "$keydir/old" 2>/dev/null
+  signpassreset
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# oldsigfiles sets osf to the old signature files SIGMON made in the loaded project's release folder
+
+oldsigfiles() {
+  local r
+  osf=""
+  for r in $p_oldsigs; do
+    oldrec "$r"
+    [ -f "$p_releasedir/$or_file$or_sfx" ] && [ -n "$(signedline "$p_releasedir/$or_file")" ] && osf="${osf:+$osf }$or_file$or_sfx"
+  done
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# oldcodelist names the functions and key lines of the old check that nothing needs any more
+
+oldcodelist() {
+  local k n x y r
+  hl "Old code you can take out of $kb_hashfile when you like (nothing uses it any more):"
+  while IFS='|' read -r k n x y; do
+    [ "$k" = "V" ] && printf "        lines %-13s %s\n" "$x-$y" "$n()"
+  done < "$uc_d/all"
+  findkeyblocks "$p_sourcedir/$kb_hashfile" "" | while IFS='|' read -r k n x y r; do
+    [ "$k" = "B" ] && [ "$n:$x" != "$kb_name:$kb_start" ] && printf "        lines %-13s %s\n" "$x-$y" "an old public key"
+  done
+  hl "Keep a check function that other code still calls: only the lines below SIGMON's in it are unused."
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importhandover checks a handover release the author signed with their own tool, and counts it
+
+importhandover() {
+  local d s="$kb_hashfile" v def="" f k
+  heading "A handover release, signed with your own tool"
+  hl "1. Raise the version number in $s, as for any release."
+  hl "2. Sign it with your own tool, the way you do now. SIGMON doesn't sign this one: your users' copies wouldn't accept that."
+  hl "3. Test it before you publish: let a copy of your last release update itself to it."
+  [ "$im_n" -gt 0 ] && hl "   Test it from $(tail1 $p_importsince), too."
+  hl "4. Publish it as usual, and show SIGMON the signed copy here. It checks that the copy holds what the handover needs."
+  if [ "$im5" != "done" ]; then echo ""; say fail "Do step 5 first: a copy that doesn't accept SIGMON's signature yet can't be a handover release."; return 1; fi
+  [ -n "$p_releasedir" ] && [ -f "$p_releasedir/$s" ] && def="$p_releasedir"
+  d="$(askfolder "Folder with the signed copy (Enter to go back)" "$def" 1)" || return 2
+  [ -f "$d/$s" ] || { say fail "$s is not in $d."; return 1; }
+  [ "$d" = "$p_sourcedir" ] && say note "That is your source folder; SIGMON takes the $s there as the signed copy."
+  echo ""
+  embeddedkeys "$d/$s" > "$work/hoall"
+  splitkeys "$work" < "$work/pkx.pem" > "$work/hon"
+  k=1
+  while [ "$k" -le "$(cat "$work/hon")" ]; do
+    v="$(sed -n 2p "$work/k$k")"
+    grep -qF -- "$v" "$work/hoall" || { say fail "That copy doesn't hold SIGMON's keys. Was it made from the $s in $p_sourcedir, after step 4?"; return 1; }
+    k=$((k + 1))
+  done
+  say ok "It holds SIGMON's key(s)."
+  updatecode "$d/$s"; v="$uc_state"; updatecode
+  [ "$v" = "done" ] || { say fail "Its update code doesn't accept SIGMON's signature yet. Was it made after step 5?"; return 1; }
+  say ok "Its update code accepts SIGMON's signature, beside your own."
+  insidesig "$d/$s"; f=""
+  for v in "$d/$s".sig* "$d/$s".asc "$d/$s".sign "$d/$s".minisig; do [ -f "$v" ] && f="${v##*/}"; done
+  if [ "$is_line" -gt 0 ]; then say ok "It is signed: $is_text, line $is_line."
+  elif [ -n "$f" ]; then say ok "It is signed: $f is beside it."
+  else
+    say warn "SIGMON sees no signature in it or beside it. Unsigned, your users' copies would refuse it."
+    askyn "  Is it signed, in a way SIGMON doesn't see?" || return 1
+  fi
+  v="$(fileversion "$d/$s")"; [ -n "$v" ] || v="$(date +%Y-%m-%d)"
+  echo ""
+  case " $p_importsince " in *" $v "*) say info "$v is counted already. For the next one, raise the version number first."; return 0 ;; esac
+  p_importsince="${p_importsince:+$p_importsince }$v"; saveproject; importcount
+  say ok "Counted: $v is handover release $im_n of $oldkeyreleases."
+  if [ "$im_n" -lt "$oldkeyreleases" ]; then
+    hl "Publish it if you haven't yet. A second handover release catches users who skip one; or, once all of your users have this"
+    hl "one, step 7 lets SIGMON take over right away."
+  else hl "Publish it if you haven't yet. Once your users have had time to update, step 7 lets SIGMON take over."; fi
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# handoverfinish ends a handover: SIGMON signs from the next release on, and its signature alone decides if the author agrees; returns 9 when done
+
+handoverfinish() {
+  local f="$p_sourcedir/$kb_hashfile" n ns a
+  heading "SIGMON takes over the signing of $p_name"
+  if [ "$uc_state" != "done" ]; then say fail "Your update code doesn't accept SIGMON's signature yet (step 5)."; return 1; fi
+  if [ "$im_n" -eq 0 ]; then
+    say warn "No handover release was counted yet (step 6). Copies out there would refuse every release SIGMON signs."
+  elif [ "$im_n" -lt "$oldkeyreleases" ]; then say warn "Only $im_n of $oldkeyreleases handover releases went out: $p_importsince."
+  else say ok "$im_n handover releases went out: $p_importsince."; fi
+  hl "From the next release on, SIGMON signs $p_name, and you no longer use your own tool for it. Anyone who has none of the"
+  hl "handover releases can't update by itself any more, and has to install your script again by hand once. The longer you wait,"
+  hl "the fewer they are."
+  ns="$(grep -nF "$eithermark" "$f" | cut -d: -f1 | tr '\n' ' ')"; ns="${ns% }"
+  if [ -n "$ns" ]; then
+    echo ""
+    case "$ns" in
+      *' '*) hl "Your update code accepts either signature now. With these changes to lines $ns, only SIGMON's counts:" ;;
+      *) hl "Your update code accepts either signature now. With this change to line $ns, only SIGMON's counts in the next release:" ;;
+    esac
+    echo ""
+    for n in $ns; do
+      sed -n "${n}p" "$f" | decideline > "$uc_d/ho$n"
+      printf "    ${CRed}-   %s${CClear}\n" "$(sed -n "${n}p" "$f" | sed 's/^[[:space:]]*//' | cut -c1-124)"
+      printf "    ${CGreen}+   %s${CClear}\n" "$(sed 's/^[[:space:]]*//' "$uc_d/ho$n" | cut -c1-124)"
+    done
+    echo ""
+    hl "Keep it as it is (k) if that function also checks other files or other keys, such as a verify command in your script. Your"
+    hl "old key then goes on being trusted, so keep it as safe as before."
+    blank
+    printf "  (y) Take over, with that change   (k) Take over, and keep accepting your own signature too   (e) Not yet: "
+  else
+    [ "$uc_calls" -gt 0 ] && { echo ""; hl "The lines of $kb_hashfile that you changed by hand accept either signature. After this, take your own check out of them, so"; hl "that only SIGMON's counts in the next release."; }
+    blank
+    printf "  (y) Take over   (e) Not yet: "
+  fi
+  read -r a || return 2
+  echo ""
+  case "$a" in
+    [Yy]) uc_backup=""
+          for n in $ns; do changeline "$f" "$n" "$uc_d/ho$n" "" || return 1; say ok "Line $n changed."; done ;;
+    [Kk]) [ -n "$ns" ] || { say info "Nothing changed."; return 1; } ;;
+    *) say info "Nothing changed: your own tool goes on signing."; return 1 ;;
+  esac
+  updatecode
+  p_import="done"; p_importway=""; p_oldsigs=""; p_importkeep=""; p_importok=""; saveproject
+  say ok "$p_name is a normal SIGMON project now. Each release: open it, press Enter to sign, publish."
+  insidesig "$f"
+  [ "$is_line" -gt 0 ] && say note "Your working copy still ends with a signature of your own tool (line $is_line). Take it out before you sign with SIGMON."
+  case "$a" in [Yy]) [ -n "$ns" ] && { echo ""; oldcodelist; } ;; esac
+  return 9
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importfinish ends the move: no more old signatures; it lists the old code that can come out of the script. 9 = finished
+
+importfinish() {
+  local r fl n x y k
+  [ "$p_importway" = "own" ] && { handoverfinish; return $?; }
+  heading "Finish moving $p_name to SIGMON"
+  if [ "$uc_state" != "done" ]; then say fail "Your update code still needs the old signatures (step 5). Stopping now would leave your users unable to update."; return 1; fi
+  if [ "$im_n" -lt "$oldkeyreleases" ]; then
+    say warn "Only $im_n of $oldkeyreleases releases went out signed both ways."
+  else say ok "$im_n releases went out signed both ways: $p_importsince."; fi
+  hl "From here on SIGMON makes only its own signature. Anyone still on a copy from before the move can't update by itself any"
+  hl "more, and has to install your script again by hand once. The longer you wait, the fewer they are."
+  oldsigfiles; fl="$osf"
+  [ -n "$fl" ] && hl "SIGMON also deletes $fl from the release folder; delete them where you publish, too."
+  if [ -n "$uc_refs" ]; then
+    echo ""
+    hl "Before you go on, look at the lines of $kb_hashfile that still mention the old signature files: $(printf '%.200s' "$uc_refs")."
+    hl "They no longer stop an update, but may show an error or an old message once the files are gone."
+  fi
+  echo ""
+  askyn "  Stop making the old signatures now?" || { say info "Nothing changed. SIGMON keeps signing both ways."; return 1; }
+  echo ""
+  retireold
+  for r in $fl; do rm -f "$p_releasedir/$r"; done
+  if [ -z "$p_oldsigs" ] && [ -n "$p_aftersign" ]; then p_aftersign=""; say info "Your after-signing command was removed (step 4 of the project can set one again)."; fi
+  p_import="done"; p_oldsigs=""; p_importkeep=""; p_importok=""; saveproject
+  say ok "$p_name is a normal SIGMON project now. Each release: open it, press Enter to sign, publish."
+  echo ""
+  oldcodelist
+  return 9
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importcancel stops the move; the project stays, the script isn't changed. 9 = cancelled
+
+importcancel() {
+  local r
+  if [ "$p_importway" = "own" ]; then
+    hl "SIGMON forgets the handover. Your script is not touched: the key block, check and line SIGMON added stay in it, and do no"
+    hl "harm. Releases SIGMON signs after this are refused by copies that never had a handover release."
+  else
+    hl "SIGMON forgets how the old signatures are made and moves its copies of your old keys to the retired folder. Your script and"
+    hl "your own key files are not touched. Releases signed after this carry only SIGMON's signature, which copies from before the"
+    hl "move refuse."
+  fi
+  askyn "  Cancel moving $p_name to SIGMON?" || return 1
+  oldsigfiles
+  for r in $osf; do rm -f "$p_releasedir/$r" && say info "$r deleted from the release folder: SIGMON won't renew it."; done
+  retireold
+  p_import=""; p_importway=""; p_oldsigs=""; p_importkeep=""; p_importok=""; p_importsince=""; saveproject
+  say ok "Cancelled. $p_name is an ordinary project now."
+  return 9
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# presignold $1=file $2=its name warns when copies made from the file couldn't accept the next release, or no old signature will be made for it
+
+presignold() {
+  local r n=0 k
+  ftype "$2"; [ "$ft" = "hash" ] || return 0
+  for r in $p_oldsigs; do
+    oldrec "$r"
+    [ "$or_file" = "$2" ] || continue
+    n=$((n + 1))
+    [ "$uc_state" = "done" ] && continue
+    k="$(sed -n 2p "$or_pub" 2>/dev/null | tr -d '\r')"
+    [ -n "$k" ] && grep -qF -- "$k" "$1" && continue
+    say warn "$2: your old $or_type public key isn't in it any more, but its update code still checks the old signatures,"
+    say info "so copies made from this file could accept no later release. Do step 5 of the move first, or put the old key back."
+    pswarn=1
+  done
+  if [ "$n" -eq 0 ] && [ -z "$p_aftersign" ]; then
+    say warn "$2: no old signature is made for it, so copies out there refuse this release"; pswarn=1
+  elif [ "$uc_state" != "done" ]; then
+    say note "$2: its update code still uses the old signatures (step 5), so this release doesn't count towards the $oldkeyreleases."
+  fi
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importpublish $@=files just signed says which files belong to this release, and where the move is
+
+importpublish() {
+  local f r l=""
+  for f in "$@"; do
+    l="${l:+$l, }$f"
+    for r in $p_oldsigs; do oldrec "$r"; [ "$or_file" = "$f" ] && l="$l, $f$or_sfx"; done
+  done
+  hl "Publish these together: $l${p_aftersign:+, and what your after-signing command made}."
+  importcount
+  if [ "$uc_state" != "done" ]; then hl "This release doesn't count towards the $oldkeyreleases yet: connect your update code first (step 5 of the move)."
+  elif [ "$im_n" -lt "$oldkeyreleases" ]; then hl "Signed both ways so far: $im_n of $oldkeyreleases releases. Come back here with your next version."
+  else hl "Signed both ways: $im_n releases. Once your users have had time to update, step 7 of the move stops the old signatures."; fi
+  echo ""
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# signedalready sets sa_sig to the first signature file beside one of the loaded project's files, in its source or release folder
+
+signedalready() {
+  local f d s
+  for d in "$p_releasedir" "$p_sourcedir"; do
+    [ -n "$d" ] || continue
+    for f in $p_files; do
+      for s in sig sig2 asc sign minisig; do [ -f "$d/$f.$s" ] && { sa_sig="$f.$s"; sa_dir="$d"; return 0; }; done
+    done
+  done
+  return 1
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importoffer asks whether to move the loaded project, which is signed already, to SIGMON step by step; 0 = yes, and it has begun
+
+importoffer() {
+  local f s=""
+  [ -n "$p_import" ] && return 1
+  if signedalready; then
+    echo ""
+    say note "$sa_sig is in $sa_dir, so it looks like you sign this script already, with another tool."
+    hl "Then copies your users have now accept only those signatures. SIGMON can move the script over step by step, so that every"
+    hl "copy keeps updating: it goes on making the old signatures for a few releases, beside its own."
+  else
+    for f in $p_files; do ftype "$f"; [ "$ft" = "hash" ] && s="$f"; done
+    [ -n "$s" ] && [ -z "$p_keyblock" ] && ! grep -q '^releasesigverify()' "$p_sourcedir/$s" 2>/dev/null && hasowncheck "$p_sourcedir/$s" || return 1
+    echo ""
+    say note "$s checks signatures with code of its own, so it looks like you sign it already, with another tool."
+    hl "Then copies your users have now accept only those signatures. SIGMON can move the script over step by step, so that every"
+    hl "copy keeps updating. Answer n if that code checks something else, or if you don't sign the script yet."
+  fi
+  askyn "  Move it to SIGMON step by step?" || return 1
+  importbegin
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importversion offers to add the script's version variable to the names SIGMON looks for, when it finds no version
+
+importversion() {
+  local f="$p_sourcedir/$1" n
+  [ -z "$(fileversion "$f")" ] || return 0
+  n="$(sed -n 's/^\(readonly \|export \|declare -r \)\{0,1\} *\([A-Za-z_][A-Za-z0-9_]*[Vv][Ee][Rr][A-Za-z0-9_]*\)=["'\'']\{0,1\}v\{0,1\}[0-9][0-9]*\.[0-9].*/\2/p' "$f" | head -n 1)"
+  [ -n "$n" ] || return 0
+  echo ""
+  hl "$1 keeps its version in $n, a name SIGMON doesn't look for yet."
+  hl "With it, SIGMON writes the version into each signature, and warns when a file is older than your last release."
+  askyn "  Add $n to the version names (Tools, Settings, 6)?" || return 0
+  vernames="${vernames:+$vernames }$n"; savecfg
+  say ok "$1 is version $(fileversion "$f")."
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importreport prints what learnsigs found: each signature file, the key that made it and what it signs
+
+importreport() {
+  local r w
+  echo ""
+  for r in $ls_recs; do
+    oldrec "$r"
+    case "$or_what" in file) w="signs the file itself" ;; digest) w="signs the file's SHA-256" ;; *) w="signs the file's SHA-256, written as text" ;; esac
+    say ok "$or_file$or_sfx: $or_type, key $(printf '%.16s' "$or_fp")..., $w"
+  done
+  for r in $ls_unk; do say warn "$r: SIGMON can't tell how this one was made"; done
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# insidesig $1=file looks for a signature inside it, in any form: is_line is the line it starts at (0 for none), is_text what stands there
+
+insidesig() {
+  local r
+  r="$(awk '
+    { l = $0; sub(/\r$/, "", l); u = toupper(l) }
+    u ~ /BEGIN PUBLIC KEY/ { k = 1 }
+    k { if (u ~ /END PUBLIC KEY/) k = 0; next }
+    u ~ /^[^A-Z0-9_"$\/^\047]*BEGIN[^A-Z].*SIG(NATURE|NED|[^N]|$)/ { a = NR; t = l; next }
+    u ~ /^[ \t]*(#|;|<!--)/ || u ~ /^[A-Z_]*SIG[A-Z_]*=/ {
+      n = split(l, w, /[ \t:="<>,#\047]+/)
+      for (i = 1; i <= n; i++) if (length(w[i]) >= 64 && w[i] ~ /^[A-Za-z0-9+\/_-]+$/ && w[i] ~ /[0-9]/ && w[i] ~ /[A-Za-z]/) { b = NR; t2 = l; break }
+    }
+    END { if (a) print a "|" t; else if (b) print b "|" t2; else print "0|" }' "$1" 2>/dev/null)"
+  is_line="${r%%|*}"; is_text="${r#*|}"
+  is_line="${is_line:-0}"
+  is_text="$(printf '%s' "$is_text" | sed 's/^[[:space:]]*//' | cut -c1-50)"
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importinside $1=folder $2=script decides what to do when there are no signature files: 3 hand over, 4 another folder, 1 an ordinary project, 2 stop
+
+importinside() {
+  local own=0 same=0 a c e0="" e1="" e2="" e3=""
+  insidesig "$1/$2"
+  hasowncheck "$1/$2" && own=1
+  [ "$is_line" -gt 0 ] && grep -q '^releasesigverify()' "$1/$2" && same=1
+  if [ "$is_line" -gt 0 ]; then
+    say ok "$2 has a signature inside it, at line $is_line: $is_text"
+  else
+    say warn "There is no signature file beside $2 in $1, and SIGMON sees no signature inside it either."
+  fi
+  for c in sha256 sha512 sha1 md5; do
+    [ -f "$1/$2.$c" ] || continue
+    say note "$2.$c is a checksum of the file, not a signature. Signing changes the file, so make it from the signed copy: an"
+    hl "      after-signing command (step 4 of the project) can do that."
+  done
+  if [ "$same" = "1" ]; then
+    e0=" (recommended)"; own=1
+    say info "The script checks it with the check SIGMON uses, so that copy was most likely changed after it was signed. Choose 1, and give"
+    say info "a folder with the script exactly as your users download it."
+  elif [ "$own" = "1" ]; then
+    e3=" (recommended)"
+    say info "The script checks signatures with code of its own, so copies your users have accept only releases signed your way."
+    echo ""
+    hl "Two signatures inside one file usually break each other, so SIGMON doesn't sign beside yours. It can take over by a handover:"
+    hl "you sign one or two more releases yourself, as you do now, and those already hold SIGMON's keys and check. Copies made from"
+    hl "them accept either signature, and then SIGMON signs. Nobody has to reinstall, and your old private key stays with you."
+    [ "$is_line" -gt 0 ] || { echo ""; hl "If you publish signature files (such as $2.sig), choose 1 and give a folder that has them beside the script."; }
+  elif [ "$is_line" -gt 0 ]; then
+    e2=" (recommended)"
+    echo ""
+    hl "SIGMON sees no code in the script that checks it. If there is none, copies out there accept an update however it is signed,"
+    hl "and SIGMON can sign from the next release on (2). If your script does check it, in a way SIGMON doesn't see, choose 3: a"
+    hl "release or two that you still sign yourself, and that already hold SIGMON's keys and check."
+  else e1="It isn't signed yet: make it an ordinary project, and SIGMON signs from the next release on"; fi
+  while true; do
+    echo ""
+    printf "    ${CGreen}(1)${CClear} %s\n" "Try another folder: the files as you published them$e0"
+    printf "    ${CGreen}(2)${CClear} %s\n" "${e1:-Make it an ordinary project: SIGMON signs from the next release on$e2}"
+    printf "    ${CGreen}(3)${CClear} %s\n" "Hand over from your own tool to SIGMON, step by step$e3"
+    printf "    ${CGreen}(e)${CClear} Stop\n"
+    blank
+    printf "  Select: "
+    read -r a || return 2
+    case "$a" in
+      1) return 4 ;;
+      2) if [ "$own" = "1" ]; then
+           echo ""
+           say warn "Copies your users have now would refuse every release SIGMON signs, and they would have to install by hand."
+           askyn "  Make it an ordinary project anyway?" || continue
+         fi
+         saveproject; say ok "$p_name is an ordinary project: its seven steps come next."; return 1 ;;
+      3) return 3 ;;
+      [Ee]) return 2 ;;
+      *) say fail "Choose 1, 2, 3 or e." ;;
+    esac
+  done
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importbegin works out how the loaded project's releases are signed now, and starts its move to SIGMON; 0 = begun, 1 = not, 2 = stopped
+
+importbegin() {
+  local d def="" f s="" a way=""
+  for f in $p_files; do ftype "$f"; [ "$ft" = "hash" ] && { s="$f"; break; }; done
+  [ -n "$s" ] || { say fail "$p_name has no .sh script, so there is no update code to move."; return 1; }
+  heading "1. How your releases are signed now"
+  hl "SIGMON reads your last published release: the script exactly as your users download it, and its signature file(s) beside it"
+  hl "(such as $s.sig). When the signature is inside the script, the script alone will do. SIGMON only reads that folder."
+  hl "If your working copy has changed since then, use a folder with the files as published (download them again if needed)."
+  signedalready && def="$sa_dir"
+  while true; do
+    d="$(askfolder "Folder with your last published release" "$def" 1)" || return 2
+    def=""
+    [ -f "$d/$s" ] || { say fail "$s is not in $d."; continue; }
+    ls_recs=""; ls_unk=""; ls_n=0
+    for f in $p_files; do learnsigs "$f" "$d"; done
+    importreport
+    if [ "$ls_n" -eq 0 ]; then
+      sigparts "$d/$s"
+      if [ "$?" -eq 0 ]; then importembedded "$d" "$s"; a=$?; [ "$a" -eq 5 ] || return "$a"; fi
+      importinside "$d" "$s"; a=$?
+      case "$a" in 3) way="own"; break ;; 4) continue ;; *) return "$a" ;; esac
+    fi
+    [ -z "$ls_unk" ] && break
+    echo ""
+    hl "Either the script there changed after it was signed, or the public key isn't in the script or beside it (a .pub file), or a"
+    hl "tool such as gpg or minisign made the signature."
+    blank
+    printf "  (1) Try another folder   (2) Go on: a command of mine makes the signature(s) SIGMON can't   (e) Stop: "
+    read -r a || return 2
+    case "$a" in 1) continue ;; 2) askaftersign; break ;; *) return 2 ;; esac
+  done
+  if [ -z "$p_releasedir" ]; then
+    echo ""
+    if [ "$way" = "own" ]; then hl "Where SIGMON will write the signed files you publish, once it has taken over. Your working copy stays as it is."
+    else hl "Where SIGMON writes the signed files you publish, each time you sign. Your working copy stays as it is."; fi
+    a="$(askfolder "Release folder" "$p_sourcedir/release" 0)" || return 2
+    [ "$a" = "$p_sourcedir" ] && { say fail "The release folder must differ from the source folder, so working copies stay unsigned."; return 1; }
+    p_releasedir="$a"
+  fi
+  importversion "$s"
+  p_oldsigs="$ls_recs"; p_import="1"; p_importway="$way"; p_importsince=""; p_importok=""; p_importkeep=""
+  case "$p_checkcode" in skip) p_checkcode="" ;; esac
+  projfacts; kbpick; [ "$kb_exact" = "1" ] || p_keyblock=""
+  saveproject || return 1
+  echo ""
+  if [ "$way" = "own" ]; then say ok "The handover is set up. The next screen shows the steps from here; start each with Enter."
+  else say ok "SIGMON knows how your releases are signed. The next screen shows the steps from here; start each with Enter."; fi
+  im_go=1
+  return 0
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importembedded $1=folder $2=script handles releases whose signature is inside the file in SIGMON's form: SIGMON takes over the same key(s)
+
+importembedded() {
+  local k r t m miss="" clash="" recs="" keys="$work/ie.pem"
+  { embeddedkeys "$1/$2"; for k in "$1"/*.pub; do [ -f "$k" ] && tr -d '\r' < "$k"; done; } > "$keys"
+  verifyfile "$1/$2" hash "$keys"
+  if [ "$?" -ne 0 ]; then
+    say info "Its signature stands between the same marker lines SIGMON uses, but it isn't one SIGMON makes: it was made another way, or"
+    say info "that copy was changed after it was signed (then choose 1 below, and give the files as you published them)."
+    return 5
+  fi
+  say ok "Your releases already carry their signature inside the file, in the form SIGMON makes. Nothing changes for your users:"
+  say info "SIGMON signs with the same key(s) and your copies go on accepting it. It only needs your private key(s)."
+  for m in $vmethod $vpqmethod; do
+    mkeyinfo "$m"; mnames "$m"
+    if [ "$m" = "$vmethod" ]; then r="$vfp"; else r="$vpqfp"; fi
+    if [ "$mfp" = "$r" ]; then say ok "$ms key $mfps...: SIGMON has it already."
+    elif [ -f "$mk" ] || [ -f "$mp" ]; then clash="$ms"
+    else recs="${recs:+$recs }$2||$r|raw|raw|file|$(printf '%s' "$ms" | tr ' ' '_')"; miss="${miss:+$miss }$m"; fi
+  done
+  if [ -n "$clash" ]; then
+    say warn "Your key set $keyname already holds another $clash key, and one key per type serves all of your projects."
+    hl "Either use a key set of its own for this script (put its key files in the key folder under another name, then Tools, Settings,"
+    hl "2), or sign one more release with your old tool that carries SIGMON's key block, and let SIGMON sign from then on."
+    saveproject; return 1
+  fi
+  if [ -n "$recs" ]; then
+    p_oldsigs="$recs"
+    echo ""
+    im_own=1; importoldkeys; t=$?; im_own=0
+    if [ "$t" -ne 0 ]; then p_oldsigs=""; saveproject; return "$t"; fi
+    for r in $recs; do
+      oldrec "$r"
+      m="${miss%% *}"; miss="${miss#* }"
+      mkeypaths "$m"
+      mv -f "$or_key" "$mk" && mv -f "$or_pub" "$mp" || { say fail "Could not write $mk."; p_oldsigs=""; return 1; }
+      say ok "$or_type key: it is now SIGMON's ${mk##*/}, encrypted. Your own file is where it was."
+    done
+    rmdir "$keydir/old" 2>/dev/null
+    p_oldsigs=""
+    keycachereset
+  fi
+  p_method="$(schjoin "$vmethod" "$vpqmethod")"; p_import=""
+  importversion "$2"
+  saveproject
+  echo ""
+  say ok "$p_name is an ordinary SIGMON project, signing with $(mshort "$p_method"). Its remaining steps come next."
+  return 1
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# importnew asks for a script that is already signed, makes a project for it (or uses the one it has), and starts its move to SIGMON
+
+importnew() {
+  local v d b n page list i
+  newproject
+  heading "Import a script you already sign"
+  hl "For a script you publish now with signatures of another tool, or of your own making. SIGMON takes it over step by step:"
+  echo ""
+  hl "  - it works out how your releases are signed: with signature files beside the script, or a signature inside it"
+  hl "  - it makes your new keys, and adds its key block and check to the script beside the old ones, without removing anything"
+  hl "  - it connects your script's own update code to that check, showing you every line before it changes"
+  hl "  - signature files: it takes in your old keys and signs a few releases both ways, so that every copy keeps updating"
+  hl "  - a signature inside: you sign one or two more releases with your own tool, then SIGMON takes over"
+  echo ""
+  hl "Have ready: your working copy of the script, your last published release, and for signature files your private keys."
+  hl "Nothing is changed until you say yes, every changed script is backed up first, and you can stop and go on later."
+  blank
+  printf "  Your working copy of the script, the .sh file you edit (Enter to go back): "
+  read -r v || return 2
+  v="${v#\"}"; v="${v%\"}"
+  [ -n "$v" ] || return 2
+  v="$(normpath "$v")"
+  case "$v" in [A-Za-z]:*'\'*) winpathfail "$v"; return 1 ;; esac
+  safetext "$v" || { safewhy "$?" "file name"; return 1; }
+  [ -d "$v" ] && { say fail "$v is a folder. Type the script's own path, for example $v/myscript.sh."; return 1; }
+  [ -f "$v" ] || { say fail "$v not found."; return 1; }
+  ftype "$v"; [ "$ft" = "hash" ] || { say fail "${v##*/} is not a .sh script. Give the script; its web page comes next."; return 1; }
+  d="$(cd "$(dirname "$v")" && pwd)"; b="${v##*/}"
+  case "$b" in *' '*) say fail "SIGMON can't sign a file with a space in its name."; return 1 ;; esac
+  crlfrefuse "$d/$b" && return 1
+  projlistset
+  for n in $projlist; do
+    loadproject "$n" >/dev/null || continue
+    [ "$p_sourcedir" = "$d" ] || continue
+    case " $p_files " in *" $b "*) ;; *) continue ;; esac
+    echo ""
+    if [ "$p_import" = "1" ]; then say info "$b is being moved already, as project $p_name."; im_go=1; return 0; fi
+    askyn "  Your project $p_name holds this script. Move that project?" || return 2
+    importbegin; return $?
+  done
+  newproject
+  n="${b%.*}"
+  checkname "$n" || n="$(printf '%s' "$n" | tr -cd 'A-Za-z0-9._-')"
+  blank
+  printf "  Name for it in SIGMON [%s]: " "$n"
+  read -r v || return 2
+  [ -n "$v" ] || v="$n"
+  checkname "$v" || { say fail "Use letters, digits, dot, dash and underscore only."; return 1; }
+  if findproject "$v"; then say fail "A project named $fp already exists."; return 1; fi
+  p_name="$v"; p_sourcedir="$d"; p_files="$b"; p_method="ask"
+  list=""
+  for n in $(candidates "$d"); do ftype "$n"; [ "$ft" = "html" ] && list="${list:+$list }$n"; done
+  if [ -n "$list" ]; then
+    echo ""
+    i=0
+    for n in $list; do i=$((i + 1)); printf "    ${CGreen}(%d)${CClear} %s\n" "$i" "$n"; done
+    blank
+    printf "  Its web page, if you publish and sign one with it (%s, Enter for none): " "$([ "$i" -eq 1 ] && echo 1 || echo "1-$i")"
+    read -r page || return 2
+    case "$page" in
+      '') ;;
+      *[!0-9]*) say fail "Pick a number, or press Enter for none."; return 1 ;;
+      *) n="$(echo $list | tr ' ' '\n' | sed -n "${page}p")"; [ -n "$n" ] || { say fail "There is no page number $page."; return 1; }; p_files="$b $n" ;;
+    esac
+  fi
+  importbegin
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# openproject opens the loaded project: its move to SIGMON while one is under way, else its seven steps
+
+openproject() {
+  if [ "$p_import" = "1" ]; then vimport; else vflow; fi
+}
+
 # ===== Signing =====
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -2960,6 +4705,7 @@ presignfile() {
   if [ -n "$chk" ]; then
     if $chk "$f" >/dev/null 2>&1; then say ok "$n: $chk"; else say fail "$n: $chk reports a syntax error"; psbad=1; fi
   fi
+  vernote "$f" "$n"
   if [ "$t" = "hash" ]; then
     for k in $m $q; do
       mkeypaths "$k"; mnames "$k"
@@ -3111,14 +4857,15 @@ signready() {
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
-# finishsign $1=failures $2=folder prints the summary line
+# finishsign $1=failures $2=folder $3=1 when a file was signed but something after that failed prints the summary line
 
 finishsign() {
   if [ "$1" -eq 0 ]; then
     printf "  ${InvGreen} ALL PASSED ${CClear}  Signed copies are in %s. Publish those files.\n\n" "$2"
     return 0
   fi
-  printf "  ${InvRed} %s FAILED ${CClear}  Do not publish; the folder keeps the last good copy of each failed file.\n\n" "$1"
+  if [ "$3" = "1" ]; then printf "  ${InvRed} %s FAILED ${CClear}  Do not publish: signed copies were written to %s, but what goes with them is not complete.\n\n" "$1" "$2"
+  else printf "  ${InvRed} %s FAILED ${CClear}  Do not publish; the folder keeps the last good copy of each failed file.\n\n" "$1"; fi
   return 1
 }
 
@@ -3238,8 +4985,19 @@ signanyway() {
 # signrun $@=files signs the loaded project's files with its current keys (called by signproject)
 
 signrun() {
-  local f fails=0 out rc
+  local f fails=0 out rc late=0
   local psl
+  if [ "$p_import$p_importway" = "1own" ]; then
+    say fail "SIGMON doesn't sign $p_name yet: copies your users have refuse its signature until they have a handover release."
+    say info "Sign and publish it with your own tool, then open $p_name from the menu: step 6 of its move to SIGMON. Nothing was signed."
+    return 1
+  fi
+  if [ "$p_import" = "1" ] && ! oldkeysmissing; then
+    say fail "SIGMON has no copy of your old key(s) yet, and the copies your users have refuse a release without the old signatures."
+    say info "Open $p_name from the menu: step 2 of its move to SIGMON takes them in. Nothing was signed."
+    return 1
+  fi
+  [ "$p_import" = "1" ] && updatecode
   projsignkeys
   psl="$(mshort "$(schjoin "$ps_c" "$ps_q")")"
   if [ -n "$ps_c" ]; then signready "$ps_c" || return 1; fi
@@ -3252,6 +5010,7 @@ signrun() {
   psbad=0; pswarn=0
   for f in "$@"; do
     presignfile "$p_sourcedir/$f" "$f" "$p_releasedir/$f" "$kb_name" "$ps_c" "$ps_q"
+    [ "$p_import" = "1" ] && presignold "$p_sourcedir/$f" "$f"
   done
   if [ -n "$p_checkcmd" ]; then
     out="$(cd "$p_sourcedir" && sh -c "$p_checkcmd" 2>&1)"
@@ -3264,13 +5023,17 @@ signrun() {
   echo ""
   if [ -n "$ps_c" ]; then unlockkey "$ps_c" || { say fail "Key not unlocked. Nothing was written."; return 1; }; fi
   if [ -n "$ps_q" ]; then [ -n "$ps_c" ] && echo ""; unlockkey "$ps_q" || { say fail "Key not unlocked. Nothing was written."; return 1; }; fi
+  if [ -n "$p_oldsigs" ]; then unlockolds || { say fail "Old key not unlocked. Nothing was written."; return 1; }; fi
   echo ""
   for f in "$@"; do
-    sigproj="$p_name"; signone "$p_sourcedir/$f" "$p_releasedir/$f" "$f" "$ps_c" "$ps_q" || fails=$((fails + 1))
+    sigproj="$p_name"
+    if ! signone "$p_sourcedir/$f" "$p_releasedir/$f" "$f" "$ps_c" "$ps_q"; then fails=$((fails + 1))
+    elif ! makeoldsigs "$p_releasedir/$f" "$f" || ! runaftersign "$f"; then fails=$((fails + 1)); late=1; fi
     echo ""
   done
-  [ "$fails" -eq 0 ] && oldkeynote
-  finishsign "$fails" "$p_releasedir" || return 1
+  [ "$fails" -eq 0 ] && { oldkeynote; importnote "$@"; }
+  finishsign "$fails" "$p_releasedir" "$late" || return 1
+  [ "$p_import" = "1" ] && importpublish "$@"
   offerrewrap "$ps_c" "$ps_q"
   return 0
 }
@@ -3683,6 +5446,11 @@ vbackup() {
       n=$((n + 1))
     done
   done
+  for f in "$keydir"/old/*; do
+    [ -f "$f" ] && [ "$what" = "1" ] || continue
+    mkdir -p "$d/old" && cp "$f" "$d/old/" && cmp -s "$f" "$d/old/${f##*/}" || { say fail "Copying $f failed."; return 1; }
+    n=$((n + 1))
+  done
   if [ "$what" = "1" ]; then say ok "$n key file(s) copied to $d."; else say ok "$n public key file(s) copied to $d (no private keys)."; fi
   for m in $methodlist; do mhaskey "$m" && say info "Write down the $(mshort "$m") fingerprint too: $(pubfingerprint "$mp")"; done
   return 0
@@ -3719,7 +5487,7 @@ keyroles() {
     loadproject "$n" >/dev/null 2>&1 || continue
     r=""
     schparts "$p_method"
-    if [ "$sc" = "$1" ] || [ "$sq" = "$1" ]; then r="signs now"
+    if [ "$sc" = "$1" ] || [ "$sq" = "$1" ]; then r="signs now"; [ "$p_import$p_importway" = "1own" ] && r="signs after the handover"
     elif [ -n "$p_nextmethod" ]; then projsignkeys; [ "$ps_q" = "$1" ] && r="signs the bridge releases"; fi
     if [ -n "$p_nextmethod" ]; then
       schparts "$p_nextmethod"
@@ -3882,6 +5650,8 @@ vkeys() {
     [ "$i" -gt 0 ] || { hl "No keys yet. Add one (a), or start a project (n on the main menu): its step 1 makes the key it needs."; echo ""; }
     n="$(ls "$keydir"/retired/*.key 2>/dev/null | grep -c .)"
     [ "$n" -gt 0 ] && { hl "Retired: $n key(s) in $keydir/retired (replaced, cancelled or deleted; kept, never used to sign)."; echo ""; }
+    n="$(ls "$keydir"/old/*.key 2>/dev/null | grep -c .)"
+    [ "$n" -gt 0 ] && { hl "Old: $n key(s) in $keydir/old, encrypted copies that still make the old signatures of a script moving to SIGMON."; echo ""; }
     printf "  ${CGreen}(a)${CClear} Add a key          ${CGreen}(r)${CClear} Rename the key files   ${CGreen}(m)${CClear} Move the key folder   ${CGreen}(b)${CClear} Back up keys\n"
     printf "  ${CGreen}(d)${CClear} Delete a key       ${CGreen}(f)${CClear} Full public keys       ${CGreen}(c)${CClear} Change a key, step by step   ${CGreen}(e)${CClear} Back\n"
     blank
@@ -3962,7 +5732,7 @@ vmovekeys() {
   local d old list f rel cnt bad=0
   needcfg || return 1
   heading "Move the key folder"
-  list="$(keysetfiles)"
+  list="$(keysetfiles; for f in "$keydir"/old/*; do [ -f "$f" ] && printf '%s\n' "$f"; done)"
   [ -n "$list" ] || { say fail "No key files named $keyname.* in $keydir."; return 1; }
   cnt="$(printf '%s\n' "$list" | grep -c .)"
   hl "Moves your $cnt key file(s), retired copies included, from $keydir to another folder, and uses that folder from now"
@@ -4005,7 +5775,7 @@ EOF
   while IFS= read -r f; do rm -f "$f"; done <<EOF
 $list
 EOF
-  rmdir "$old/retired" 2>/dev/null
+  rmdir "$old/retired" "$old/old" 2>/dev/null
   say ok "$cnt file(s) moved to $d. SIGMON uses that folder now."
   [ -n "$(ls -A "$old" 2>/dev/null)" ] && say info "Other files in $old were left where they are."
   return 0
@@ -4094,6 +5864,12 @@ vhelp() {
     hl "  6 Update check    SIGMON adds releasesigverify() and its two helpers, which check a signed file on the router"
     hl "  7 Sign            checks, your passphrase, signs, checks each signed copy the way users' copies will, writes it"
     hl "Each later release only needs step 7: open the project and press Enter. SIGMON shows every step's state on one screen."
+    echo ""
+    printf "  ${CWhite}%s${CClear}\n" "A script you already sign another way (i on the main menu)"
+    hl "SIGMON reads how your last release was signed. With signature files beside the script, it takes in your old keys and signs a"
+    hl "few releases both ways: the old way for the copies your users have now, and its own for the ones that follow. With a"
+    hl "signature inside the script, you sign one or two more releases yourself, already holding SIGMON's keys, and then SIGMON"
+    hl "takes over. It shows what comes next at every point."
     echo ""
     printf "  ${CWhite}%s${CClear}\n" "The code SIGMON adds (steps 5 and 6), above your script's first function"
     hl "  releasepubkeys()      prints your public key(s). Any check needs it; never edit the key lines by hand"
@@ -4529,8 +6305,9 @@ vsettings() {
       passnames
       printf "    ${CGreen}(5)${CClear} Passphrases     : ${CYellow}%s${CClear}\n" "STORED, NOT SECURE: ${pn:-none yet, the next one you type for a key is saved}"
     else printf "    ${CGreen}(5)${CClear} Passphrases     : typed each time you sign (not stored)\n"; fi
+    printf "    ${CGreen}(6)${CClear} Version names   : %.110s\n" "${vernames:+$vernames, then }version Version toolversion"
     echo ""
-    printf "  Select (1-5, e=Back): "
+    printf "  Select (1-6, e=Back): "
     read -r sel || return 0
     case "$sel" in [Ee]) ;; *) echo "" ;; esac
     case "$sel" in
@@ -4556,11 +6333,73 @@ vsettings() {
       5) if [ "$storepass" != "1" ]; then cls; fi
          vstorepass
          pausekey ;;
+      6) cls
+         vvernames
+         pausekey ;;
       [Ee]) return 0 ;;
-      *) say fail "Choose 1, 2, 3, 4 or 5, or e to go back." ;;
+      *) say fail "Choose 1 to 6, or e to go back." ;;
     esac
   done
 }
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# vvernames sets the variable names SIGMON reads a script's version from, then shows the version it now finds in each project's scripts
+
+vvernames() {
+  local v w out="" rc
+  heading "Version names"
+  hl "SIGMON signs each script with its version, read from the line that sets it, for example version=\"1.2.0\". It always looks for"
+  hl "version=, Version= and toolversion=. If your scripts use other names, enter them here: one or more, with a space between them."
+  echo ""
+  hl "Your names are checked first, in the order you enter them, in every project. Capitals matter. The line must start with the"
+  hl "name, or with readonly, export, declare or typeset before it. A web page's version comes from a comment on its first lines."
+  echo ""
+  hl "Your names now: ${vernames:-none}"
+  blank
+  if [ -n "$vernames" ]; then printf "  Version names (Enter keeps them, - removes them all): "; else printf "  Version names, for example SCRIPT_VERSION (Enter for none): "; fi
+  read -r v || return 0
+  echo ""
+  [ -n "$v" ] || { say info "Nothing changed."; return 0; }
+  safetext "$v"; rc=$?
+  [ "$rc" -eq 2 ] && { safewhy 2 "name"; return 1; }
+  if [ "$v" != "-" ]; then
+    set -f
+    for w in $(printf '%s' "$v" | tr ',;' '  '); do
+      w="${w#\$}"; w="${w%%=*}"
+      case "$w" in
+        readonly|export|declare|typeset|-*) continue ;;
+        ''|[0-9]*|*[!A-Za-z0-9_]*) set +f; say fail "Not a variable name: ${w:-=}. Use letters, digits and _, not starting with a digit. Nothing changed."; return 1 ;;
+      esac
+      case " $out " in *" $w "*) ;; *) out="${out:+$out }$w" ;; esac
+    done
+    set +f
+    [ -n "$out" ] || { say fail "There is no variable name in that. Nothing changed."; return 1; }
+  fi
+  vernames="$out"; savecfg
+  if [ "$vernames" != "$out" ]; then say fail "The setting could not be saved in $cfgfile."; return 1; fi
+  if [ -n "$out" ]; then say ok "Saved. SIGMON looks for: $out, then version, Version and toolversion."
+  else say ok "Removed. SIGMON looks for version, Version and toolversion."; fi
+  verreport
+}
+
+# ----------------------------------------------------------------------------------------------------------------------------
+# verreport lists the version SIGMON finds in each project's scripts (in a subshell, so no project stays loaded)
+
+verreport() (
+  projlistset
+  shown=0
+  for n in $projlist; do
+    loadproject "$n" || continue
+    for f in $p_files; do
+      { ftype "$f"; [ "$ft" = "hash" ]; } || continue
+      [ -f "$p_sourcedir/$f" ] || continue
+      [ "$shown" = "0" ] && { echo ""; hl "The version it finds in your projects:"; shown=1; }
+      v="$(fileversion "$p_sourcedir/$f")"
+      if [ -n "$v" ]; then printf "    %-16s %-28s v%s\n" "$p_name" "$f" "$v"
+      else printf "    %-16s %-28s ${CYellow}none found${CClear}\n" "$p_name" "$f"; fi
+    done
+  done
+)
 
 # ----------------------------------------------------------------------------------------------------------------------------
 # setkeyset picks the key set SIGMON uses among those in the key folder; a name with no files there is never saved
@@ -4995,7 +6834,9 @@ vdelproject() {
   heading "Delete a project"
   hl "Removes SIGMON's settings for a project. Its files, its release folder and your keys are kept."
   pickproject "Delete which project" || return 0
-  askyn "  Delete project $p_name?" && rm -f "$projdir/$p_name.cfg" && say ok "Project $p_name deleted."
+  askyn "  Delete project $p_name?" || return 0
+  [ -n "$p_oldsigs" ] && retireold
+  rm -f "$projdir/$p_name.cfg" && say ok "Project $p_name deleted."
   return 0
 }
 
@@ -5011,7 +6852,7 @@ vtools() {
     printf "    ${CGreen}(1)${CClear} Verify signed files            check signed copies the way your users' copies will\n"
     printf "    ${CGreen}(2)${CClear} Sign a single file             for a file that isn't part of a project\n"
     printf "    ${CGreen}(3)${CClear} Delete a project               SIGMON's settings for it only; its files are kept\n"
-    printf "    ${CGreen}(s)${CClear} Settings                       key folder, key set in use, openssl, update check, storing passphrases\n"
+    printf "    ${CGreen}(s)${CClear} Settings                       key folder, key set in use, openssl, update check, storing passphrases, version names\n"
     blank
     hl "Keys (fingerprints, back up, add, rename, move, delete, change) are under Keys (k) on the main menu."
     blank
@@ -5047,7 +6888,8 @@ nextstep() {
     i=$((i + 1))
     loadproject "$n" >/dev/null || continue
     projectcounts
-    [ -n "$cl_stop" ] && hint="${hint:+$hint, }$p_name ($i): step $cl_stop"
+    if [ "$p_import" = "1" ]; then hint="${hint:+$hint, }$p_name ($i): its move to SIGMON"
+    elif [ -n "$cl_stop" ]; then hint="${hint:+$hint, }$p_name ($i): step $cl_stop"; fi
     if [ -n "$p_oldmethod" ]; then
       oldkeycount
       [ "$ok_n" -ge "$oldkeyreleases" ] && printf "  ${CYellow}Old key:${CClear} %s (%s) has signed %s releases since its switch; take the old %s key out (open it, then step 1).\n" "$p_name" "$i" "$ok_n" "$(mshort "$p_oldmethod")"
@@ -5062,7 +6904,7 @@ nextstep() {
 
 newproject() {
   p_name=""; p_sourcedir=""; p_files=""; p_releasedir=""; p_method=""; p_nextmethod=""; p_keyblock=""; p_checkcmd=""; p_checkcode=""
-  p_oldmethod=""; p_oldsince=""
+  p_oldmethod=""; p_oldsince=""; p_aftersign=""; p_import=""; p_importway=""; p_oldsigs=""; p_importsince=""; p_importok=""; p_importkeep=""
 }
 
 # ----------------------------------------------------------------------------------------------------------------------------
@@ -5103,6 +6945,7 @@ vmenu() {
     if [ "$cnt" -eq 1 ]; then printf "  ${CGreen}%-7s${CClear} Release %s: check each step, then sign\n" "(1)" "$names"
     elif [ "$cnt" -gt 1 ]; then printf "  ${CGreen}%-7s${CClear} Release a project: check each step, then sign\n" "(1-$cnt)"; fi
     printf "  ${CGreen}%-7s${CClear} New project: set it up step by step, then sign it\n" "(n)"
+    printf "  ${CGreen}%-7s${CClear} Import a script you already sign, and its keys: SIGMON takes it over step by step\n" "(i)"
     printf "  ${CGreen}%-7s${CClear} Keys: which project uses each key, their details; add, rename, move, back up, delete or change a key\n" "(k)"
     printf "  ${CGreen}%-7s${CClear} Tools: verify, sign a single file, delete a project, settings\n" "(t)"
     printf "  ${CGreen}%-7s${CClear} Help: the steps, the code SIGMON adds and how your script uses it, and a practice project\n" "(h)"
@@ -5114,14 +6957,17 @@ vmenu() {
     read -r sel || exit 0
     case "$sel" in
       [Nn]) newproject; vflow ;;
+      [Ii]) cls; importnew; n=$?
+            if [ "$im_go" = "1" ]; then pausekey; vimport
+            elif [ "$n" -eq 1 ]; then pausekey; [ -n "$p_name" ] && [ -f "$projdir/$p_name.cfg" ] && [ "$p_import" != "1" ] && vflow; fi ;;
       [Kk]) vkeys ;;
       [Tt]) vtools ;;
       [Hh]) vhelp ;;
       [Uu]) cls; vupdate; pausekey ;;
       [Ee]) exit 0 ;;
-      ''|*[!0-9]*) say fail "Choose a project's number, or n, k, t, h, u or e." ;;
+      ''|*[!0-9]*) say fail "Choose a project's number, or n, i, k, t, h, u or e." ;;
       *) n="$(printf '%s\n' "$names" | sed -n "${sel}p")"
-         if [ -n "$n" ]; then loadproject "$n" && vflow; else say fail "There is no project number $sel."; fi ;;
+         if [ -n "$n" ]; then loadproject "$n" && openproject; else say fail "There is no project number $sel."; fi ;;
     esac
   done
 }
@@ -5182,11 +7028,15 @@ case "$1" in
   -status)
     cliproject "$2" || exit 1
     flowstate
+    if [ "$fs_block" -eq 0 ] && [ "$p_import" = "1" ] && ! oldkeysmissing; then fsset 7 block "SIGMON has no copy of your old key(s) yet" "step 2 of the move to SIGMON, below"; fi
+    [ "$fs_block" -eq 0 ] && [ "$p_import$p_importway" = "1own" ] && fsset 7 block "not by SIGMON yet: your own tool signs until the handover is finished" "the handover's steps, below"
+    stb="$fs_block"; stw="$fs_warn$fs_stop"
     heading "$p_name"
     flowshow status
+    if [ "$p_import" = "1" ]; then importstate; heading "Moving $p_name to SIGMON"; importrows; fi
     echo ""
-    if [ "$fs_block" -gt 0 ]; then printf "  ${CRed}Not ready to sign: %s step(s) to do first.${CClear}\n" "$fs_block"; exit 1; fi
-    if [ "$fs_warn" -gt 0 ] || [ -n "$fs_stop" ]; then printf "  ${CYellow}Ready to sign; read the steps marked above first.${CClear}\n"
+    if [ "$stb" -gt 0 ]; then printf "  ${CRed}Not ready to sign: %s step(s) to do first.${CClear}\n" "$stb"; exit 1; fi
+    if [ "$stw" != "0" ]; then printf "  ${CYellow}Ready to sign; read the steps marked above first.${CClear}\n"
     else printf "  ${CGreen}Ready to sign.${CClear}\n"; fi
     exit 0 ;;
   -putkey) cliproject "$2" || exit 1; putkeysproject; exit $? ;;
@@ -5207,104 +7057,104 @@ case "$1" in
 esac
 
 exit 0
-#Signature: sigmon/1 project=SIGMON file=sigmon.sh version=1.4.9 pq=ML-DSA-87 pqkey=sha256:18a1b9ba7caff5565121beb48df032863c94acce406b3eb79374b04b8ade50de
-#Signed: 2026-12-24 03:31:58 UTC (v1.4.9)
+#Signature: sigmon/1 project=SIGMON file=sigmon.sh version=1.5.2 pq=ML-DSA-87 pqkey=sha256:18a1b9ba7caff5565121beb48df032863c94acce406b3eb79374b04b8ade50de
+#Signed: 2026-12-27 18:32:09 UTC (v1.5.2)
 #-----BEGIN ML-DSA-87 SIGNATURE-----
-#Uk53WrjtAiNb0UPs0vQv0kZ2o0e3NW7ScS62ChXBeiQWDh8NjDm6iQxqJZdnXmfo
-#xpfnbS/kXTe2io0Cnyq97gjL4aHW8IVXVCFcDVn1V9WpJ1PLLQvBSpYZvUVbY/Xn
-#2WLipBQlQm4DFG+MjZiOE0UIWcsDN38tv9JasAoY4SjJT7C/Gu30FXysXHlJS4+m
-#sioxKFrQm7QbZeyqdu0lA5769/WclYYZ1geHPVJdHaw1TedhlvM/fiaceOqC0zVC
-#uVK2lnV9aoZ1O0SQZ0ZoiBsEeKYuduU6M+53pqPsIPLV5l8QljcMUeV0ZXQZNG1H
-#4trHNMqhm0gsuuox6VfrdmNEtdby5m0snLjICD1HtjMPxksfZLOnYzKwW8da5Nc4
-#G5uUL6oInQdrNIQpzYnvH8xhE/QvyDdfttyv5Xt+K43z0bzFAqORGG1SbE0Y2r/2
-#2Ho1rhuu4t9m0yEWQFu2FwjJIcyo0vCMivWkSF8Mr1Iyg8PTrmvP9RQGvDCyS97m
-#p+QaKH+t5bVZAPnrwatCMI9ruFrWDUxwN+SbzgMKdUQDp8d6FlmpBRmGQvKfT8Yn
-#u0ooiSNAzaYfgN/XPBnf7LqjQO4RP1nZkQLHH6evdyeaUTBIgvtZ+zIfefsxBlN0
-#mAiR1+OkfjJg+sgvZNwuvqVP01ExdAESZABque/evM+98w4aUQABe2wU1iJrlyDi
-#H3FM4qo9x0dnbChKvYWKeIl05764vBrU9HbTBsv0KAdrbQpJfebdpMRRj9Vlj8gM
-#PMhDUV0FX+wPoJld4Erjxtas3QDZUKQIcoH3VbE7bbxNt++Y1nQxTBhbfZ0UWWTt
-#4dWTBZaWMtEkPfho+WisCjP65W/PkQ1f7hqJ76rfThTrb9MEwUrw+ge5MMB39W75
-#HqjlgcQzG3SZUVtFNhg/MM3VnqzXihywe9pLJ3+x0lsbPPr9+KfvX8UhqSgruh/e
-#6rElStqJ07jLHnZQRx7AR/pUHtZTyQRFjFVrwfnPE/AFkg+9Tw5ZFWRogdum9AWC
-#t3b2pAiIPlptSmQpNG0zIFQ7nZszTFnAt2iHqmF9MGq0qml1p6p48aEMJsa6ajhc
-#srsUo4fsbGbZ87SB4jWJMKxM5C3AzGzLI7YkU8RNmSRK8c4lGLZL0EIZC51eyjK0
-#08qajH+tSqoW/umRcZY6RG/WIKCzbapEryButUlvbqaFirQZqXDeZ5vD0NbIpQ6k
-#d3wDrLWCWGoUD+aljOjWcFs2kMdbtDdOUX8HfLvYA/U5Y+Mf7YtI3WTa7xpkF1eT
-#4E08YvPJ0u4bE0+5PzNCw1AJTstGWjBcsRymJrpt1Asp2eysxDLYCmycDatzEXam
-#ERe8VaqDLpNJ2zxionGgy6ygOji19yHCj5UWLqi0DTgN5ORPfHZsfk0alo+qHZkh
-#QH1EpXurvW5ZNmohNZaAAEUn3lZxikLfJV0+3WkUdbCgXXLg6C9+ThY/qBrmdk6W
-#vS5EOQM63OED5UOOHdgQdx8zPEWXKigTRqP7+p2+TY8DG65RnBqUYcB6Wchy0kmp
-#iBuIHzqDmgbmlVRngP0T3RScr6jFUNjRjnlYstNPqFmtShxJGis4OS8Dm8bKMHwP
-#fC+ZNwFohK3nS5QPAlXdZs29LjbK8N5Aw0GTrXHgrD+Zrwhoa+9DxyYH/MrRFwda
-#efs9HlyLszEeAtEz3tgOFmueGk4iiImWAOKWdvG8OSVSWGUPswz0I+iUolOzycKD
-#av8WtHllGt64wqOHt3DZ4tnVCpXszgYdo2viCP4Ey1GurYEEnltg8kr6pFxrd+0r
-#gO0GMfoPW62slKMdJCEO7NpJmun43X8pZnXPMZG+IFB7CVQfAPLCwHfoJ0F4M7oh
-#RiXdMzB30CzaYq0QvZ0qKuJPopBb1N9F4LFB0X+H26GIW2FibsQO0MxXXTzZU3Pj
-#a+PMWKGtcWmZqix8q7fe2E2tyQ6ze6jRlqAdImX5+lX9gxnIqyW/bN+6nzIk5OJh
-#jC3IBs6nsSlpRTznYxTBI0mTph6Al5Nqns8sPUo28Z8sdYTIhWJEy4ABO/lwUbHt
-#9ZAIRdLNm+7yLU6+25TrLOWfWkNkbOqLr/gXLUa6J//xBgKu9rP3upYbiyZmkQIX
-#+eQF9SlMhdAGjNfqJes5fft1snyFN/X+AorPmoiJaS7mnMrE2j5UAm6BP6aSwJ1j
-#L1W3gn4y++14Lja/7kc4H7bS/fWSXysS0GVcH40i+P16e8UJLaE1egH/ngeB+FH+
-#3LYK2YYHQW5Nfu3OKcHGPA5DxjN5EVXWbUICry956fG0Pxrljn8XTmhmgPRG7hk+
-#A1uVs8AjOerPzWTqoISloa2dSLXQAEjqRgxR4BZqtq1yc/koQj6Kk7kO1WcJx0nh
-#tLDqZGrQfZSBIczv6IY9trvsnCWTppsj8BwhAY4UlnSby4WHliU96oX2rrbEKhEW
-#T6OoXV2oQ4b5ax0/uJQiq9C1lj7KQVpeVb2LaN7TOEI2CpU2gLepbGgRBhiPcW1C
-#145n+xjD+68ND7w3n/JJRl0hx/t1e0trT0r/hp5XQcQD3gqb1IFGHSXrnG0rFNXf
-#958StKMdPmCwuu2zbO2TxBcmP/qlxhou/WxxldLqSQP9MZenGQNqSQcoNuVPdR+1
-#8qUneooSgYO6UetTzDw9TmmTx7KTp9hg5ZgKfmFtmpaROeAsu51e48Pz9is0Kn02
-#KuugkpiB3AO2u1PpAZ3k/d1H4ALRxRLAvhbsBALv3MvAokBFSwKuJaBIrY5lHEX8
-#ZEvdg65Lrw84dlMwCvk8HwwWOMF+8uWGek/A/jWppOfX7Z7T7na2o8ixJxODEg8v
-#V/8g7v6Kk2K+DDbCn4Cu0QOmQppnAcT842PhuwKEgt+MYV3UepLurmrdvOI8lBvK
-#d1cbD5QdGlviDtEBExw7XdC4Kd6zWvDAPV8i79NtmPwtEiUd3NZyfuwra6uVeMS2
-#Yi7io+5X+ROS3aisURyHuYC8AK1bLqG85Qxn5qUTLPmfmbFCrW0lIUzNSVvSl+TW
-#qt42Ho+xhHKQiT94Z9Iem5qYy/R6bZStOtyTLDuc/6Qf5qBxLuON5h/PIF4uKhp7
-#9d9jquZQs7KRn0aXCL+U29GDCMoOxFGe8hjPnZcAMG5sdvq6GAP1Hqld81zTXXPQ
-#nH3aBkqQlWP42XhdTTj4rF68EgpRsWrUs2VR/Ew3idnyHVgfR+/LPO3xwgEL3Re0
-#zOYbIZxBCZUSeQZXMPtHUv4DGmCXc84JSyqjKVK7zD5qEicPD4G9OWej3jb+DQqX
-#5BzD/HvoLeL2fn7gFG35VfupLIFYG6i2VOOly1ERIk7ZppY6urU3y5qF2ia1ou6Z
-#+LNvNCbOZS2umauwC51r3ASvwrSSwKtvPOQeJeknTFG8fxcsRtPGrqA70DSkNO6M
-#IQMz2c9x83JwNaqyMe8xv1NdJj907MUaM4xCyJ0cEHKD0csQ40DOZxR1cDoksTgW
-#wC0n/PubQIssMgPCBbQeexDFwHh7DEi5VRUNenM4pmuHiQE7lJIf4WyWHYwrI3Wf
-#dugg7BNP0S47E1BgWL5LEKVVgSQGsEwikjw1xO2P7UPCLumMEpIe4oIN/7fbtQ9a
-#acxbKQ1zWx3pRCfV69F0TWziJrNkkezHUsanILWuYaDHpYta0dpw2rMhSd9N4klg
-#rvRZecrZwYJY6COx3uKFsgmpPDbrf1TfBa1W1ojyYmovZ3AY5A52X6Q4ddGMh53W
-#pxOLF3CDMLnKoszP3FzPfhh1Gv0mNaa+ar8FIPvEd/GaK/yQMMTju/z32HPyYW5N
-#bOkfruwXtgL9+67ph7/tu/aNL3m3uTvPD9KxY9dN8KnduPTsdzjR9SwvDRAx0XeW
-#ziXRgPURj6lMp/JUh1mIJsTwaBhzFj5CUL7A/ry1dDicfk3ZRSE25eBZ9+sIGMyq
-#Q4DBqNpfBVGnV7XPb9Cvtxi3/tCfpTVHkMhOSb6FibAkkcJE4ZdKLELriPBdpQB7
-#1iuHCkuDMFrtwbVjIrivFPP586VEZP1SPDP6aVW0yPBMSbu1R3VMP3oagPJORxTc
-#cNlMJf6HTcOpEJx4CYtNFrShhhDke4/ECk8MKyAl9A5R+uyqia0P+PkVvFHHxB2l
-#wTUMc2A1TzHlPyi4XbXSFHLbSHKhEc3tCyGFa56temAPHYq7G30qY3lyVNiwojVe
-#arXsgUD0PUPxgBvUwejqw0eYutKmn+uph6ZWFbiob5A5IV2t00jp0KrQYzRqYMIB
-#HBh8+OFUylAOH1Zz73QjWK1Si4j37WOgoEXZqmUciAfXBjUnOwnsAXKnOIe+h4mt
-#mwNNgAMdXlv77fZnfbUW2rbPNTNJldoS+xrmV8h7KTYktthzd5nv424bqdyXV8hu
-#jVdORtkOT8MYWn4LytqXttVsTAyirGabbkGTsUYsgdx1CQWG/orWeZVZpXoYswAZ
-#e+yYROAorHE4z9sReLy7FgndCDFGpZQW7pdGVOr6KKpyRaY9NPoi2CZR+tq11Nk8
-#j7ONe39918e6kGLr0rHGtghCkm2k95TuM2QwK4GOsLqzZkt3i1TttRf12m+PWU32
-#ODWCYSpfNVxtqHvkIEjAHCKU1Toa6o5upl/U02XFFZYvjNgaluSvLWhulbEqrYu5
-#03dWMIRrtKShSSdjmOoUnUeI2ERTJ1WqorP9BS5M6F3NLV1vFlWqmHNEiHLCHgBJ
-#8Gq0Y0lEdcQgjPniHLjnwdk8k18RVRSEv36/PYFp85QaKktkHrslTEJLJ2RP10g4
-#qfOllNEGZ3/9fV30C73B26RLeIn6MUheo/jJfF1kgfKvpUIA0i7Mu8l+pQzztVIQ
-#9mr8Q2a/nt/F/LajvdymFb22BJxVVGPvAGACTMf60D/m8M1jQTtEpsn5j/JbWRm0
-#/NWStjKQ8ymKL9ny1b48gkNaA64Ri62l6DtOvLHQV+XCMfSnhXDEnroJyAhdmZk7
-#phP1J5zVRgSRlh2FdFCy5vg7r0ah3XQV4lM4fO7oaoEIsPp8CQTCQdyCDpaFXIaq
-#pC3NtM1pGj0VC6l6KqMSfvd+DAtHGd2h+vuR15c03xnhHw5lsaXqIkeGEsR7tUAK
-#TtOZOtMy0Omm4pComZ9zvp/sTlfyVZDvMWblJNpKgMhWR7A55PX9O5EcsU5WAtwN
-#ZQS3IPCOOLr7soPlwRFqMkmhT4VfvBpfTrhuqnDqDkjR9RAvrz1x3vddsCDm+HOw
-#j+60RhM38a6UENKJbvJP5dyup+n5X2BkkFNm97bD4UPLm2EeT8gGrOPAnQ1/+qVO
-#ofds/BJBJq9U+Qu1F+UIm5QLd93GKOR3JM29GLyxxvF+FrCfEpWVI7U8s45bOLW4
-#erOCYYp3kGCyF5Z1ydl+RVOL/QI9e7RcebKHa+c7S334HPUWAzJ5Ygkz6TOVSJxZ
-#SldcdAfCRabBuC+zoK7oLzDEK/6C7QuxbcQL3rDbSpJsZ6b9oXf80cKqf/vryO57
-#PXPpXcrwGEzoSE5iSVvP/H8K7UDGhEbpFVumsNxDe81+9ksa3w2B4UguiYr908od
-#OGCKCuGNbFEvVocxeBKtti/8dWEoKXhMbg8X/LG0j96otj4keE+h6l3a9axpIn6r
-#Mfs+D4u4MRaJ+In0CAm4dBK1STGpoNQ8IkMwPkqLHtUZ85s0Eaosud1LsXbY7+Bv
-#z/b3YZKcui38v6dIa/LA8DQ13fswDaaq7+wEz7xy6l1VsGHCN1JvBAQVx0djv/IT
-#a9FnbkfrzGZhRC+YMRdOH1w9iczopJFJMQoU/tMC857TTECauQzZgbTGEVWlCL0b
-#Z/lKv0nNWgDiYzaKrKJuBiyTpDasoeTTFaNXQ67hF9RyVdxiTp6GpDL4TiGOnIBM
-#jsmVeYT37AoUMLmIcwGdTudBer6D79Hy7mdxZBxlCuwS6aozjueKPnxu3xRQBFDq
-#yQXlWiehthMXZNKLeHoQ1kNhRu/rwGFpfckraMnF7AH4YZhqXWAHpYwWuRjAaLZ7
-#M+1zls/9uYDB2BBx4Nftd2zVF5xHboBMtxTvo9q4/GUxDBKlFH6yuaaZZaoScNeF
-#eS8+D95L3PFlU1S1JEw0wBe1UeMh34UOQ8bzsPsfEusNF2hxco7FH0pPWHV25vH/
-#AhNoeoKfuAJHSGyapLkmRWt7kJ7FESNUcXO86Rfq+/4PtNLm+gAAAAAAAAAAAAAA
-#AAAAAAAAAAAAAAAHEBceJSwwNQ==
+#fcpdkvzJ5CeJn9bV79XXOj7GtDn7+wZxWbEkay5KqIWdLuAYVXUdhHvJjzUS/yzK
+#Hb8ZgiEdyICaRUfmXe0v5v5F0LdRSmRLV2AhKeBSgQU2x7de9hWpt9fqBUBvG0r6
+#bpyHK3Cjch8MvvYExgcCk6fxgpNp6z/cm9ZtN+F1UUkx2iu54LBj7hTUqT0Lv/Gt
+#dOp/ZDpmO40EXcrlCaTt+FNsKzNCFR4/UbRHs5PR/yL0a34PwldbN7pRTbB7q+6K
+#7O9AOm6pvoCjf9Dbctf7P1wVtSfp0ioeSpwvpA03kCrBf7/lLeCIyFcxb4vZ+GJz
+#VEiFuhW4VMwpnTuIw8aRdweMIuS2JJrFhp5yNE1/ZGS79ERUZefsupD3H6s84Biz
+#k3g57Yh+EIv/7B54SfX2xRswd+pqKG9bArO7Lotk7OjCFZvPuLhFmYk82cZdRMo5
+#cuDQ8CS6zhU34y3+uaofGmmGypL/m8utQVbszk0wvvRxg2GxVBs98rMyyLj6U/pQ
+#6qQM5JZ5O25GI5Rx30bdcIJMWg7eyJ+SyHroX/E04PdiGaCJcjybxUMYqoSTlpq7
+#vz0T5HganVS0vpBvYxufKMn16nghr45oiZeDIcJjY2XLonP5DWw+PRC0SFdBCcwY
+#4yXZhgUtJBV7mrk2hrD9M34msH/uk2HPxEmBiZsd6lNopPABR6AW9d7l5S3nmOSr
+#IHrntTLliUuDV+A8rtl7zsMx0nh21zf9bt2/VD4ImMgamDCiSsQKl2hlnr92V/4y
+#HEtXjfNqxhun4QS7zupvSDcJDmBGyMHEkdk3PMw380jHYEXtQ1bzIGm2Yot3kJ+D
+#BuVYy5VGOLVaMYJkZt+bYI5CnpJhVen3Oo2+Hzap3HW/8eDX9OYqg03g3Mmv12Lb
+#NsgNY1rMwoOkJcmJpQypNC3kFesxzB9QsXjn2/atXdRD6tvvjfv8sJF2yYGuf3Qt
+#to/60yaivoQ0CnSS4tKpWxKMMqbhWNe8p3sun+wHa3vQD4v/J8iXZV46+NhHF0LO
+#rNxy1hsAD5sVg7CIoQXp5qPF53MqbdJuEFCfjDr3Pj/8J7NfwGqDTym8fP2aE4UY
+#HfpVtKY+pdo2I4xhJDFXI6wP9CYYLH1N0yDuXaKe83hBm/3zGktfGkpUbt7pKbre
+#GmH4WlbLxSi6f5lL33Q4siXcbCgSE+l9VoDBxJWnXSVSxF2AKjvmWffhXPx71W4T
+#ZSE+IwHA/B6pcenxGNGsKg8wWMfMGR4wTRYvuORwT/xr3x5gQyG11MfYbzT+O9SJ
+#4l8hFB0Wrs112UfQvP7odhsZmNiAe+cT2Tm19/y4VHuqZgc53QQGc6Ko1Jw/ePGB
+#vz/Y2AXRPSuMPkMED8gsqgpsr6fbOnHc8J4W2hOFVdk4tdhhqSRyjUNP4CAFPKAV
+#i4HgmSfHoRwpmlPLUTvfzEa/O9vUnamjMAVpuCOTovfqkEGbI28rQ/h4GbV2Vc56
+#ug50Rm1gouoZpEhgm1DrgabQSRtIx6NAZ/G3pIGjB9yExZkeK/6ULh0KP8JC534u
+#36IEUe0GOnL+B8V+EkC5ZKv3151uT9Y+XzRLAcb+aywX/RAHUxOXSJ/C0yzSbDu6
+#nwnDzwF8JWyPnKl2UGfnge10matJC1p2oSfJNsyv71pMi6QFMA2jZahSOLjkAUsI
+#PrZNkfeegsRP4Xc0qwBQ9d/JamBDLnAZPzkF52lfPfjF+iIzhQGNaK23wstkqI4v
+#PzqcfWX4ip9h0SSDFjbLwi8oJoq1DN22OuyeQnh28Cr8JrWhQcFxqbWvGRrAops6
+#XA6dbkj6fSMKF1cc45wnrSpO4t8+tT2/bD9JRc4xGO2grKKMWea5kd7wJFgwKDmr
+#gIt2YC6z39qd2UV4Cbt/8JkTlqJTug5HO7j4u5p5v9xhBbkfiCe4W4muRLAChS9j
+#dqPqx/qJkiiEy/LF5jcEg8YijHjsG6Pjtq7eT7u40aXnE9vM20HeX3+uOODWVd+7
+#teFv+c/VozCmPJCDM/fGeqdqog/W2G5CkT1HVQrRzGjhEMxo+o9lsjoTLax+0gWD
+#r5JMe/1UOCYQiWVgv+Nu/n0Tbq7RT/8Qq6WvueYfvjAjvM6O3S3ymwWaZBwV6CsJ
+#DgYYECdsYlk1RWG70SZTy7hLqweDpgjrX636VI0R4Z+zhZQDzpWwOoaiXy0/ckyP
+#kL4iy8HKU0pyLoQzWy0YlP+LGGZMuCZ/LOjBz7DBcDKzaTK4izSRceN3P4WfCEQy
+#qjebtXX6QPcByjpKGEAcIayZHurTmMPvSYlZxBUuttpzHW2XnYVfaS4YqsrW42Pr
+#QEASOo1GQdT/q1piyXxTk6MzbjsV8uNP9T+BFcvY2RVrbm1/Srgj5lWLNYPDzCmC
+#FYABfNk7m8ExqrBZJRC8YIOmzD7OH2OIas5a++R/+6LU0h3m27Z2M4vaqW1LNBFr
+#E7QrMaB/fs4EeQvH8FWOUDo97J6cfxSnDwZSzdZRqd1AC388TzEYO7zgqK7VoMul
+#0WtZi10jQSzg/16gMtQPjf6oAQ7s00617UqdH+mKFaNthjyssQWVcgJ0xPAYPm9W
+#r7SFA2H88aKPAb0VDvfsbMKNmhggRjgWWEnbkV9sTcXiePuZDXOh6gPFi03RoBZs
+#vq0DA4cf6agRsljBJ65RXho+OXoPlOcOXDQch7U7td6uKKp84APTGD3za9RWUE22
+#ONodVt3HBVmsui0hsBOA3O5Pkbh/bBj0wD7JoE1DkHcwHh524TacF+eo0A2somcF
+#ThRniSiZcFcuk0rIOky8enlkpsPsA5jO/BBw5yeFt3U/xwficpi2ghr9GwBeJdpf
+#dqbaR3hdXKN1sUom0UisoNtu6HlIDA6en1B60zOa2A/e8vcjskQDuBvku4/2V0KC
+#Oq0PPQu24VXM27uvZtvy5Z9B1yvMhY5ovwoFdnSllJrNN+adgcmsnpUXVYD2QREY
+#y3jn0h1v3HH2S5Z5XmdWDf1pnIKE4WQJpsgwdOB8+t419jph04EWxEVJ6YAmaTKE
+#NvVKLlu2yxIjUIEGn0bdcjLSKUrARu4fQpah186Re4WDRrCSHwVOOWZ92E3JK7HV
+#8RHr9xuFRkI8KBhopOSuInEha3A/X4MqGxNTNGMInk0A9GrUVGhAC984YYMOZTmY
+#kjltOKxH9AarVR2VEXDDdtlEHslHx4sk50neZlP3haA2qrg8rZNxflWJCaUZtjiW
+#gruhRGmMzgwlK5FqLYUYlXvOgM+2gxvwxTmuY/zjcOOpNOMzkJ8uIcTEVYO+GTp2
+#qBt+/jgiKFBd/LzCDOQMs+wQ5+s9PjULWDVdyBgmNjDP5vPFIkSHtPgHU3I3/Eos
+#iamHV6CMV6nwTM2k+TehouQhzS7KWtTi2XXO0AGclqcV7AHFK8x+4pPblgWGpnL3
+#/dVeW9NFXo2x0f6ncEjxUeo0pD5po1rFq3SBGNjFO5ADs3V2R8FE8LDBzvNZVc+7
+#PHjuEBnnWBKp0h9YALJe7MuwoJSDyg6pwD+nVQV6RxGFC/yFzXZT/ZnoI56PRekQ
+#mIAl94c/pjGn4ILmI6j8WB2/W0LpvwTy41PySYVhdIJmg84jxEYiplPWoeO7wbB5
+#BiJHD65GvNy4x0Y0zS4SXnrsk4KKBj/nTs5ZjyUi3QqONzZMQ+NEUKs16I+jD3UH
+#0f/2YAXyFCQYUX3ODY5a4qwe+5UqtW8tqxZ36peHJ2QBJLEAPmszv0B5oe8k1d3v
+#DDZq9DkXOiVvKQTDdP86NbPe9/Xfn7liEud+UcKwzAkTWSE6Ro0SxKR0tlsVvbLt
+#VmwQmRdwRVddigeQkth5b4nRH0+j7L0IXe/Sov7iPPhViGfW9ztRwgNOSCQAnuCs
+#GoiVZpEdMrVvxl1KjoHNWyaB/QxnnI5JKlFdxiMohLveY1A03kNakeO/6scLL87n
+#JWYSF/4NcP1up4VOQpOEDrk7+MHkRnxa4gB4BI8P72IMgg46I1a9PWIeY/paPbB4
+#/GN6MqV/DbMRjTE9wxS3hcHFgJTCOTQ5+4GLoAKItGDYfiwxoDSggJsJt5yOhhJ3
+#NtFUYf/u2bdZkE4zpO43OFVeZnt/75o7yT0IjelBtR2LpNf86AL6HOKrLNv4uSc4
+#zu2Ayvm5q+RzH58jeuNKUHfaWpwHUndLPGMvFevb6zUWOfmmcfoWCH7uEPMlAysj
+#HLRXksAq6Tm3fRCWxs4mCvmhOQ+djLcKgRIf6wXQitlf91NAg3kYWDG0pi8RWS8q
+#8eadmdyltFgYvD6v37pSt+SRboP+O3HXWjhZ8U1ZIaTbhUnKcm4p/Inax7MtDYVT
+#Bwpr+KaZUmCA8XwATQ8SMAsie742JzluSyXwwiXat0nk4D8onZCQCUjmgTF5feIY
+#7DoaKM+nQsVKPBS15zEimIW03G2Jxfvv/f0K/p+V8gRs+iTWfCCqsxOzECFjuz3I
+#2BRd31I+WUQusotyJ00/3JH0grmJ/JDUCbHivSaBztKJ7+8UCx0MUQvkp5bYqZL0
+#cmPeoHureHeGabFgXdTTrxyanOtm7j26eNPg/sn1AnLJAJp72ejUbcWdIDcX+VvL
+#HOLnoJ+IYoGyY0oFxOkouWscItUlCl8WXt/ntD5hUiYmDeqwD58YsUiwym1tGNBD
+#ffnDF2EpiOlObRLSP6vSz/HNFu90q0qGRBcRaO1tlMpJFZEcZY58LJKceUDB6xXU
+#bE1+edMIYtGjxUUGJRRHMAJmcPL4bZ/6g2t6Rm9U8kqXZmjqe38ZDn65WHSnxkwE
+#vtpMk2EVnj4IwcayCf2j2uFK4YmUA7qUwN09+0sGL7BRoKR+X5OeLp8RX2/8P6/H
+#2IWchjRY4M/M3losq34hgdmFMML47PhcxRxHHiQPJkCIlpaAytzklGZ1r19UYODD
+#s+6X/TmqjdQALhRCpO2S5xD2RVoHpNPOJuCBdw/7cjmFpcexSByGFAjhad9Bapm9
+#nZqaMiOir6VuF8wemMF0f8251AzhTbtZtkhY7FaWY/o+uCuhn6tl66lBJhgcD/3f
+#8aAvgst55Kr4YM1/jz/NzQeIsBQ4Nm5vCLRINBx2nYZVkoi45MzeE3ulherxjltp
+#u/+cdVfvJrHUn4fgj6J/KRbSMN1RJQ0faKoyqFs+SvMkctDnfyPVTIYKHo8j0Gia
+#AfsWRXdjGjQ/XsUVS3jB/IzkvpN/2zWN1Sh0nAVHmmuVLOJ80fHscD8ZKTqR9gsf
+#oMBLUr7cFfigwESVAyOlUfc4oEiMyx1EtR5AomEqkt5tfGzIfWkt0id7vInNxn7S
+#Z2oX51Z7Mcw1cnZsEDOZBKlTbMoKFzELpso1WlkQchvohFLELaynkaVA18d+3728
+#kIF3jyCndJBzchm3MuehpxV+T6iYn0UXQlXLFEiLNrfwNt5mPzXc59LaEmQVf3u9
+#kNoJqYdkpvfr7wUsY1CbFcvStt/WIWmiCgBbMPleO9NfP8uG48jw0DGBzB3eqEiK
+#6XsAyIQaxDb+ZO6/TzwYFGW2/RazAz60dAGWfO2bcomsZF8jID03fCW5guPrOSGB
+#GZ0i0QfrUUqjd4ksN2dF5C+4Dg2v2zDz9KG9ZrPrziiGES/4HJ1IDxbw8HMN/j+w
+#gqP5JYjK+kLab+uxi+oWuCKeELDuyPTRIOObmasSGrQiPXXeeDiDQBkwu9t4R4vN
+#hCrFTLytB0oN1BhAIqFWVJc08Lod09XDOfP1Igl30DkzZGBurllxxc0/Wdsgseqg
+#h8x0jBhNR9CqtDrWo8etm7VAb0xA4XunP7Z9e8NvmJSFO1NUHeNhcaoP61NTfHZm
+#RcbhV/UN/WojKZD/2BlIMj7JwJYp6WeHmI06CRxnZn0qIXt/ftsaQ8licmVwh/Og
+#lPCPSP6S0aDxj/HgFNyzZSaX53260vMEV2mH69mubMKboGlR8RWFM5egBgOBlZoK
+#gN5n9kmJ6GRw/DXHY5XPhABg4HtNU3zlwDgqQAvp1ZN84qKADu9TV5yxpKyhcEUg
+#/+jwtv87rrVL3Sx/ZWBvL0qO6G6iFN+ic/qi/Mx1wjVNHOc1PoGMPLmvy2DwJhF1
+#MRwZZYM13uFkkwwtDed1En4vB8hBr3B9fkwu7qPKlVQJEzJ7rc3vBgweLEJNYXiG
+#scLX2Q08TVVvccL6+zQ9QVF3iXCho7jF5RIgOoSOn9U2UpOVqwd0kMTqAAAAAAAA
+#AAAAAAAAAAAAAAAHFB0jKTA1Og==
 #-----END ML-DSA-87 SIGNATURE-----
