@@ -1,4 +1,7 @@
 v1.5.2      - (December 27, 2026)
+            - MINOR: SIGMON now has the ability to import existing signed scripts that were signed using different
+              methods, and provide a path to transform them under the methodologies that SIGMON uses, ie. keys
+              and signatures self-contained within the same script.
             - PATCH: Fixed an issue when importing an already signed script, where step 5 (update check) showed as
               done even though the rewired update function still needed the old signature file. It now shows as
               "to do" and offers the change, so updates keep working once the old signature files are gone.
@@ -42,7 +45,8 @@ v1.4.9      - (December 23, 2026)
             - PATCH: Fixed: signing failed after you switched to another key set, or deleted a key and made a new
               one of the same type, without restarting SIGMON.
 
-v1.4.2      - PATCH: Each file now carries a #Signature: line with the project, file name, version, signing
+v1.4.2      - (December 22, 2026)
+            - PATCH: Each file now carries a #Signature: line with the project, file name, version, signing
               algorithms and key fingerprints. Both signatures cover it, so it can't be changed afterwards. The
               -verify switch shows the current entry.
             - PATCH: The check code SIGMON adds to a script takes an optional file name, and refuses a release that
@@ -57,4 +61,5 @@ v1.4.2      - PATCH: Each file now carries a #Signature: line with the project, 
             - PATCH: Step 1 now lists the method, each key and any old key kept during a switch on lines of their
               own, so the line no longer wraps.
 
-v1.4.0      - Initial Release
+v1.4.0      - (December 21, 2026)
+            - Initial Release
