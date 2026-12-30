@@ -524,6 +524,8 @@ again and SIGMON goes on where you were.
 **Have ready:** your working copy, your last published release with its signature file(s) exactly as published, and your
 private keys.
 
+![Starting an import: SIGMON finds an Ed25519 .sig and an SLH-DSA .sig2 file, and what each one signs](screenshots/sigmon-import-start.png)
+
 | Step | What happens |
 |---|---|
 | 1 How your releases are signed now | SIGMON reads the published copy and the signature files beside it, and works out which key made each one, what it signs (the file, or its SHA-256) and how it is written. It knows Ed25519, Ed448, ECDSA, RSA, ML-DSA and SLH-DSA signatures made with openssl, raw or in base64. |
@@ -533,6 +535,14 @@ private keys.
 | 5 Your update code | Your script's own check function gets one line at its start, so that the code that calls it now uses the signature inside the file. A line that stops an update because a separate signature file can't be downloaded is changed to go on without it. SIGMON shows each change and asks; what it can't change safely it lists for you to change by hand. |
 | 6 Releases signed both ways | Sign as usual. SIGMON makes its own signature first, then the old one(s) over the finished file, and checks each the way your users' copies do. **Publish all the files it names, together.** It counts these releases by version. |
 | 7 Finish | After 2 such releases, and once your users have had time to update, SIGMON stops making the old signatures, moves its copies of the old keys to `retired/`, and lists the old functions and keys you can take out of the script. |
+
+The steps partway through, with the update code next:
+
+![The seven steps of a move, the first four done and step 5 to do](screenshots/sigmon-import-steps.png)
+
+Step 5 shows each change to your own code before it makes it:
+
+![Step 5: the line SIGMON adds to the script's check function, and a download line it changes, each with a y/k/e question](screenshots/sigmon-import-code.png)
 
 After step 7 it is a project like any other. Good to know:
 
@@ -699,5 +709,4 @@ router. In a script the first refuses and the second only warns.
 | `<key folder>/<key name>[-<type>]-next.*` | A new key waiting for step 4 of a key change |
 | `<key folder>/retired/` | Replaced, lost, cancelled or deleted (retired) keys |
 | `<key folder>/old/` | Encrypted copies of the old keys of scripts being moved to SIGMON; Back up keys (everything) and Move include them |
-
 
