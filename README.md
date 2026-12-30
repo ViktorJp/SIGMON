@@ -5,8 +5,10 @@ Released: 2026-Dec-27
 
 ![The main menu, with three example projects: one switching keys through a bridge release, one with a step to do, one ready](screenshots/sigmon-main-menu.png)
 
+# SIGMON - release signing for your scripts
+
 SIGMON (`signing/sigmon.sh`) signs shell scripts and web pages so that copies of them, and anyone checking them, can confirm
-a file really came from you and wasn't changed on the way. This guide describes SIGMON v1.4.9; its screenshots show made-up
+a file really came from you and wasn't changed on the way. This guide describes SIGMON v1.5.2; its screenshots show made-up
 keys, projects and paths.
 
 SIGMON runs on your PC in Git Bash, or any POSIX shell with openssl. Signing ECDSA needs OpenSSL 3.2 or later (for
@@ -142,8 +144,9 @@ just cut the post-quantum part out.
   old signature at the end is damaged, SIGMON refuses to sign and names the line, rather than cutting the file there. Build such
   a line from two strings in your code. After signing, SIGMON also checks that the signed copy holds every line of the file.
 
-The version on the Signed line comes from a `version=` or `Version=` line (quoted or not) in a script, or from a `vN.N` in
-a comment on a page's first five lines. With none, the Signed line has only the date.
+The version on the Signed line comes from a script's `version=`, `Version=` or `toolversion=` line, or from a `vN.N` in a
+comment on a page's first five lines. If your scripts keep it under another name, add that name (see "Version names"). With no
+version, SIGMON shows a note and signs with only the date.
 
 ## First run: choose the key folder
 
@@ -191,12 +194,14 @@ block`, or `spare: no project uses it`). Then it lists your projects. Each entry
 do**, **step N to do before signing** or **ready, N warning(s)**), the keys it signs with and their fingerprints, its
 folders and files, and the last signed date. A project in the middle of a method switch reads **BRIDGE: switching A ->
 B**, with the keys that sign its bridge releases now, the keys it switches to, and whether a bridge release is out yet. A
-**Next:** line says what to do. Its items:
+script on its way from another tool reads **moving to SIGMON**, with the old signatures it still gets and how many releases
+went out signed both ways, or how many handover releases were published. A **Next:** line says what to do. Its items:
 
 | Key | Item |
 |---|---|
 | a number | **Release that project**: its seven steps, then signing |
 | `n` | **New project**: the same seven steps, from the start |
+| `i` | **Import a script you already sign**, and its keys: SIGMON takes it over step by step (see "Moving an already signed script to SIGMON") |
 | `k` | **Keys**: every key with its details and use, and their upkeep (below) |
 | `t` | **Tools**: verify signed files, sign a single file, delete a project, settings (key folder, key set in use, openssl, the daily update check, storing passphrases) |
 | `h` | **Help**: the steps, the code SIGMON adds and how your script uses it, and a practice project |
@@ -242,6 +247,19 @@ Its items:
 
 **Tools, Settings, Key set in use** picks among the key sets already in the key folder; it never saves a name with no files.
 To rename your key files, use Rename here.
+
+## Version names (Tools, Settings, 6)
+
+SIGMON looks for `version=`, `Version=` and `toolversion=`. If your scripts use other names, such as `SCRIPT_VERSION` or
+`VERSION`, enter them in Settings item 6: one or more, with a space between them. You can also paste the whole line.
+
+- **Your names come first,** in the order you enter them, in every project. If a script has none of them, SIGMON tries `version`
+  and `Version`, then `toolversion`. If the same name is set more than once, the first one with a real value counts.
+- **The line must start with the name,** or with `readonly`, `export`, `declare` or `typeset` before it. Capitals matter, and
+  indented lines aren't read. A value made by a command or from another variable (`version="$(...)"`) is passed over.
+- **A `v` in front of the number is left off,** so `"v2.5.49"` is signed as version 2.5.49.
+
+After you save, SIGMON lists the version it now finds in each project's scripts, so a mistyped name shows at once.
 
 ## Storing passphrases (Tools, Settings, 5)
 
@@ -302,10 +320,15 @@ line endings, a key block that no longer holds your key) stops the flow at that 
 | 1 Signing key | Pick the method. If you have no key for it, SIGMON makes one now (you choose the passphrase). For a project already released with a key, picking another method starts the switch through a bridge release; while it is under way, and until the old key is taken out, step 1 shows the switch screen. |
 | 2 Project | A name (for menus and `-sign NAME`) and the source folder: your working copies, the files you edit. |
 | 3 Files | The files you publish: usually the script, plus its web page. Optional: a check command SIGMON runs in the source folder before every signing; if it fails, nothing is signed. |
-| 4 Release folder | Where the signed copies go (default: `release/` in the source folder). It must differ from the source folder, so working copies stay unsigned. |
+| 4 Release folder | Where the signed copies go (default: `release/` in the source folder). It must differ from the source folder, so working copies stay unsigned. Going back to this step (type 4) also asks for an optional **after-signing command** (below). |
 | 5 Key block | Finds the script's key block and writes your public key into it, or adds one. See The key block. |
 | 6 Update check | Optional: adds the function your script calls to check a downloaded update. See The update check. |
 | 7 Sign | Checks, asks for your passphrase, signs, checks each signed copy the way users' copies will, and writes the release folder. |
+
+**The after-signing command** runs in the release folder once for each file, after SIGMON has signed and checked it, with the
+file's name as `"$1"`. Use it for anything that must be made from the signed copy: a checksum file, or a signature by another
+tool. For example `sh /c/Users/you/make-checksum.sh "$1"`. If it fails, or changes the signed file, the release reads FAILED
+and must not be published. `-` at its prompt removes it.
 
 Marks: **done**; **ready** (step 7, when everything is in place); **to do** (the flow stops there; for steps 1-5 signing
 waits until it's done); **warning** (signing is allowed, but read it first); **skipped** (an optional step you said no to);
@@ -340,9 +363,15 @@ MYSCRIPTKEYS
 - **Written over:** step 5 shows the keys in the block now and the keys it will write, each with its fingerprint and whose
   it is (your key, your new key, a retired key, or not one of yours). It asks, then writes. If it takes out a key that
   isn't yours, it warns: copies of your script holding only that key will refuse releases signed with yours, so their users
-  would reinstall by hand once. If your users run a release carrying that key and you still have its private key, sign with
-  that key instead.
-- **Several blocks:** step 5 lists them and asks which one to keep current.
+  would reinstall by hand once. If your users run a release carrying that key and you still have its private key, use
+  Import (`i` on the main menu) instead: it takes in the key you sign with now.
+- **Keys your script's own check uses are protected.** When the script checks signatures with code of its own (not
+  `releasesigverify`), replacing the keys that code reads would break it: copies made from the script would refuse every
+  update signed the way you sign now. Step 5 says so, and offers to move the script to SIGMON step by step (recommended), or
+  to add SIGMON's own key block and leave yours as it is. `-putkey` refuses such a block.
+- **Several blocks:** step 5 lists them with the keys they hold and the functions they are in, and asks which one to keep
+  current, or `n` to add SIGMON's own beside them. Two blocks with the same name can't be told apart, so SIGMON doesn't
+  write to either.
 - **A key outside any block** (for example in a variable): SIGMON says where it is and that it can't keep it current. Move
   it into a block yourself, or let SIGMON add its own and delete the old lines.
 - **No block yet:** SIGMON offers to add `releasepubkeys()` (with a block named `<PROJECT>KEYS`) above the script's first
@@ -468,6 +497,85 @@ openssl pkeyutl -verify -pubin -inkey mldsa87.pub -rawin -in pqbody -sigfile pqs
 Each `openssl` line prints `Verified OK` or `Signature Verified Successfully` for a genuine file. Files signed before SIGMON
 wrote the Signature line have the same layout without that line.
 
+## Moving an already signed script to SIGMON
+
+For a script you publish now with signatures of another tool or of your own making. **Import** (`i` on the main menu) does the
+move with you, one step at a time. New project offers it too when it finds a signature file beside your script or code in it
+that checks signatures, and so does step 5 when it finds keys your script's own check uses.
+
+**Why it takes a few releases.** The copies your users have now know one way to check an update: the old one. They refuse a
+release signed only by SIGMON, whatever the script holds. So the first releases still carry the old signature, which those
+copies accept, and already hold SIGMON's keys and check, which the copies made from them use from then on. Nobody has to
+reinstall anything, as long as they update once in that time.
+
+How that goes depends on where your signature is. SIGMON finds out from your last published release, and picks the way:
+
+| Your releases are signed with | SIGMON's way | Who makes the old signature |
+|---|---|---|
+| **Files beside the script** (`.sig`, `.sig2`, `.asc`...) | Both signatures on each release | SIGMON, with copies of your old keys |
+| **A signature inside the script** (a block or a line in it) | A handover | You, with your own tool, once or twice more |
+| A signature inside it that SIGMON or openssl made in SIGMON's own layout | Nothing to move: SIGMON takes in your key | |
+
+Nothing is changed until you say yes, every changed script is backed up first, and you can stop at any step: open the project
+again and SIGMON goes on where you were.
+
+### Signature files beside the script
+
+**Have ready:** your working copy, your last published release with its signature file(s) exactly as published, and your
+private keys.
+
+| Step | What happens |
+|---|---|
+| 1 How your releases are signed now | SIGMON reads the published copy and the signature files beside it, and works out which key made each one, what it signs (the file, or its SHA-256) and how it is written. It knows Ed25519, Ed448, ECDSA, RSA, ML-DSA and SLH-DSA signatures made with openssl, raw or in base64. |
+| 2 Your old private keys | Give the folder they are in, whatever their names. SIGMON finds the ones your release was signed with, and keeps an encrypted copy of each in `<key folder>/old`. A key without a passphrase, or with a blank one, gets one for that copy only. Your own files are only read, and go on working as they do now. |
+| 3 The new method and its keys | As in step 1 of any project. |
+| 4 SIGMON's key block and check | Added to your script beside your old keys and code, which stay as they are. |
+| 5 Your update code | Your script's own check function gets one line at its start, so that the code that calls it now uses the signature inside the file. A line that stops an update because a separate signature file can't be downloaded is changed to go on without it. SIGMON shows each change and asks; what it can't change safely it lists for you to change by hand. |
+| 6 Releases signed both ways | Sign as usual. SIGMON makes its own signature first, then the old one(s) over the finished file, and checks each the way your users' copies do. **Publish all the files it names, together.** It counts these releases by version. |
+| 7 Finish | After 2 such releases, and once your users have had time to update, SIGMON stops making the old signatures, moves its copies of the old keys to `retired/`, and lists the old functions and keys you can take out of the script. |
+
+After step 7 it is a project like any other. Good to know:
+
+- **Order matters.** An old signature covers the whole file, so it must be made after SIGMON's. A `.sig` made before SIGMON
+  signs doesn't match the published file. SIGMON does this in the right order; a script of your own belongs in the
+  after-signing command.
+- **Don't stop too early.** Someone who skipped every release signed both ways can't update by itself after step 7, and has
+  to install your script by hand once.
+- **The separate signature files** may still be downloaded by your script during and after the move. They no longer decide
+  anything, so it doesn't matter when they are gone.
+- **A signature SIGMON can't make** (gpg, minisign, a key in a hardware token): choose "a command of mine makes it" and give the
+  command that makes it now. SIGMON runs it after signing each file.
+- **A lost old key** can't sign the releases in between. Cancel the move (`c`), sign with SIGMON as an ordinary project, and ask your
+  users to install that release by hand once.
+- **From the command line,** `-sign <project>` makes the old signatures too, and `-status <project>` shows the steps of the move.
+
+### A signature inside the script: the handover
+
+Two signatures inside one file usually break each other: each has to cover the finished file, or stand last in it. So SIGMON
+doesn't add its own beside yours, and doesn't need to know how yours is made. Instead you sign one or two more releases
+yourself, with your own tool. Those already hold SIGMON's keys and check, and accept **either** signature. Then SIGMON takes over.
+
+**Have ready:** your working copy and your last published release. Your old private key stays with your own tool.
+
+| Step | What happens |
+|---|---|
+| 1 How your releases are signed now | SIGMON finds the signature in your published copy, whatever its layout, and the code in the script that checks it. |
+| 2 Your old private keys | Not used: SIGMON never needs them. |
+| 3, 4 The new method, SIGMON's keys and check | As above. Your own keys and code stay as they are. |
+| 5 Your update code | Your own check function gets one line at its start: a file with SIGMON's signature is accepted there, and any other goes on to your own check, as now. Where your check isn't in a function of its own, SIGMON says which line to change by hand and how. |
+| 6 Handover releases | Raise the version, sign with your own tool as you do now, and publish. **Test it first:** let a copy of your last release update itself to it. Then give SIGMON the folder with that signed copy; it checks that the copy holds its keys, accepts both signatures and is signed, and counts it. |
+| 7 Finish | After 2 of them (or 1, if all of your users have it), SIGMON signs every release from then on. It shows one more change to that line, after which only its own signature counts. |
+
+- **SIGMON refuses to sign** the project until step 7, from the menu and with `-sign`, because copies without a handover release
+  would refuse its signature.
+- **Someone who skipped every handover release** has to install your script by hand once after step 7.
+- **Keep accepting both** (`k` at step 7) if that function also checks other files or other people's keys, such as a verify command
+  in your script. Your old key then stays trusted, so go on keeping it safe.
+- **SIGMON asks when it isn't sure.** When it finds a signature but no code that checks it, or code but no signature, it says
+  what it found and lets you choose: another folder, an ordinary project, or the handover.
+- **A checksum file** (`.sha256`, `.md5`) isn't a signature. Signing changes the file, so make the checksum from the signed
+  copy; an after-signing command can do that.
+
 ## Changing a key (Keys, c)
 
 A user's copy only accepts files signed with a key it already holds. So a new key first travels to your users inside a
@@ -577,10 +685,10 @@ router. In a script the first refuses and the second only warns.
 
 | Path | What |
 |---|---|
-| `~/.sigmon/sigmon.cfg` | Key folder, key set in use (the key files' name), openssl command, the daily update check, and your passphrases as base64 text if you turned that on (not secure) |
+| `~/.sigmon/sigmon.cfg` | Key folder, key set in use (the key files' name), openssl command, the daily update check, your version names, and your passphrases as base64 text if you turned that on (not secure) |
 | `~/.sigmon/history.log` | Every file SIGMON signed: date, project, file, version, key type and fingerprint |
 | `~/.sigmon/keyscan.cache` | What the Keys screen found when it checked each release copy, kept until the copy, the keys, the openssl command or SIGMON change; safe to delete |
-| `~/.sigmon/projects/<name>.cfg` | One per project: folders, files, method (and a switch under way, or the old key kept after one and the releases signed since), key block, your choices on steps 5 and 6, check command |
+| `~/.sigmon/projects/<name>.cfg` | One per project: folders, files, method (and a switch under way, or the old key kept after one and the releases signed since), key block, your choices on steps 5 and 6, the check and after-signing commands, and a move to SIGMON under way (how the old signatures are made) |
 | `~/.sigmon/backups/<file>.<date>` | A script as it was before SIGMON wrote a key or code into it, or SIGMON itself before an update replaced it |
 | `~/.sigmon/update.check` | The last check for a new SIGMON on GitHub: when, and the version found |
 | `~/.sigmon/keychange-<method>` | A key change between its switch and the last project's release |
@@ -590,5 +698,6 @@ router. In a script the first refuses and the second only warns.
 | `<key folder>/<key name>-mldsa44.*` ... `-slhdsa-shake-256f.*` | Post-quantum key pairs, one per type |
 | `<key folder>/<key name>[-<type>]-next.*` | A new key waiting for step 4 of a key change |
 | `<key folder>/retired/` | Replaced, lost, cancelled or deleted (retired) keys |
+| `<key folder>/old/` | Encrypted copies of the old keys of scripts being moved to SIGMON; Back up keys (everything) and Move include them |
 
 
